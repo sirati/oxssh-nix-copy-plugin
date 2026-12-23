@@ -1,0 +1,48 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797460341,
+        "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "oxssh": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797801407,
+        "narHash": "sha256-TczqgErbJFnyGTBim22diRmPynaaWvaeH3Jqpqv7In4=",
+        "owner": "sirati",
+        "repo": "oxssh",
+        "rev": "b3f5841ab37a8f3e90392deb67efea6400ac5bb4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "sirati",
+        "repo": "oxssh",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "oxssh": "oxssh"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

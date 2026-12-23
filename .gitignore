@@ -1,0 +1,8 @@
+/build/
+/result
+/result-*
+/rust/target/
+*.o
+*.so
+*.dylib
+*.a

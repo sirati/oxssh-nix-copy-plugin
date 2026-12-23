@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["oxssh-nix-ffi"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

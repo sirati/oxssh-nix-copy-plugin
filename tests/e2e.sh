@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+# End-to-end integration test suite for oxssh-nix-copy-plugin.
+# Uses only ephemeral stores, keys, and localhost ports (zero private data).
+# Usage: tests/e2e.sh /path/to/plugin/out /path/to/oxssh/bin
+set -euo pipefail
+
+plugin_out=$(realpath "${1:?expected oxssh-nix-copy-plugin output path}")
+oxbin=$(realpath "${2:?expected oxssh bin directory}")
+nixbin=${NIX_BIN:-$(dirname "$(readlink -f "$(command -v nix)")")}
+openssh_ssh=${OPENSSH_SSH:-$(command -v ssh2 || command -v ssh)}
+openssh_sshd=${OPENSSH_SSHD:-$(command -v sshd || true)}
+openssh_keygen=${OPENSSH_KEYGEN:-$(command -v ssh-keygen)}
+
+if [[ -f "$plugin_out/lib/nix/plugins/liboxssh-nix-store.so" ]]; then
+  plugin_lib="$plugin_out/lib/nix/plugins/liboxssh-nix-store.so"
+elif [[ -f "$plugin_out/lib/nix/plugins/liboxssh-nix-store.dylib" ]]; then
+  plugin_lib="$plugin_out/lib/nix/plugins/liboxssh-nix-store.dylib"
+else
+  echo "error: liboxssh-nix-store shared library not found in $plugin_out/lib/nix/plugins" >&2
+  exit 1
+fi
+helper_bin="$plugin_out/bin/oxssh-nix-helper"
+
+umask 077
+tmp_base=${TEST_TMPBASE:-${XDG_RUNTIME_DIR:-$HOME/.cache}}
+mkdir -p "$tmp_base"
+dir=$(mktemp -d "$tmp_base/oxssh-nix-plugin-e2e.XXXXXXXX")
+oxsshd_pid=
+sshd_pid=
+cleanup() {
+  for p in "$oxsshd_pid" "$sshd_pid"; do
+    if [[ -n "$p" ]]; then
+      kill "$p" 2>/dev/null || true
+      wait "$p" 2>/dev/null || true
+    fi
+  done
+  if [[ ${KEEP_TMP:-0} == 1 ]]; then
+    echo "Kept test artifacts in $dir" >&2
+  else
+    chmod -R u+w "$dir" 2>/dev/null || true
+    find "$dir" -delete 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+mkdir -p "$dir/bin-ox" "$dir/bin-openssh" "$dir/bin-sidebyside" "$dir/bin-remote-helper" "$dir/bin-remote-stock" "$dir/data" "$dir/sessions" "$dir/home" "$dir/cache"
+export HOME="$dir/home"
+export XDG_CACHE_HOME="$dir/cache"
+export XDG_CONFIG_HOME="$dir/home/.config"
+export XDG_STATE_HOME="$dir/home/.local/state"
+
+# Local PATH variants:
+# 1. bin-ox: `ssh` -> oxssh (drop-in)
+ln -s "$oxbin/oxssh" "$dir/bin-ox/ssh"
+# 2. bin-openssh: `ssh` -> stock OpenSSH (isolated PATH with no oxssh anywhere)
+ln -s "$(realpath "$openssh_ssh")" "$dir/bin-openssh/ssh"
+ln -s "$(command -v sh)" "$dir/bin-openssh/sh"
+# 3. bin-sidebyside: `ssh` -> stock OpenSSH, `oxssh` -> oxssh (not replacing ssh)
+ln -s "$(realpath "$openssh_ssh")" "$dir/bin-sidebyside/ssh"
+ln -s "$oxbin/oxssh" "$dir/bin-sidebyside/oxssh"
+
+# Remote helper wrappers (deterministic PATH without mutating host)
+cat > "$dir/remote-helper-wrapper" <<EOF
+#!/bin/sh
+exec "$helper_bin" "\$@"
+EOF
+chmod +x "$dir/remote-helper-wrapper"
+
+cat > "$dir/remote-stock-daemon" <<EOF
+#!/bin/sh
+export OXSSH_RICH=0
+exec "$nixbin/nix-daemon" "\$@"
+EOF
+chmod +x "$dir/remote-stock-daemon"
+
+# Put helper + nix-daemon in bin-remote-helper so auto-dispatch finds oxssh-nix-helper
+ln -s "$helper_bin" "$dir/bin-remote-helper/oxssh-nix-helper"
+ln -s "$nixbin/nix-daemon" "$dir/bin-remote-helper/nix-daemon"
+ln -s "$nixbin/nix-daemon" "$dir/bin-remote-stock/nix-daemon"
+
+export NIX_CONFIG="experimental-features = nix-command
+sandbox = false
+substituters =
+builders =
+plugin-files = $plugin_lib"
+unset OXSSH_RICH OXSSH_RICH_FD OXSSH_APP_TRANSPORT_SOCK
+
+"$openssh_keygen" -q -t ed25519 -N '' -f "$dir/host"
+"$openssh_keygen" -q -t ed25519 -N '' -f "$dir/user"
+
+ox_port=$((24000 + (RANDOM % 10000)))
+cat > "$dir/oxsshd.toml" <<EOF
+listen_addrs = ["127.0.0.1:$ox_port"]
+host_keys = ["$dir/host"]
+authorized_keys_files = ["$dir/user.pub"]
+password_authentication = false
+kbd_interactive_authentication = false
+EOF
+
+cat > "$dir/ssh_config" <<EOF
+Host ox-loop
+  HostName 127.0.0.1
+  Port $ox_port
+  User $(id -un)
+  IdentityFile $dir/user
+  IdentitiesOnly yes
+  BatchMode yes
+  StrictHostKeyChecking accept-new
+  UserKnownHostsFile $dir/known_hosts
+EOF
+
+start_oxsshd() {
+  local extra_path=$1
+  PATH="$extra_path:$PATH" "$oxbin/oxsshd" -D -e -f "$dir/oxsshd.toml" \
+    --single-user --no-privsep --data-dir "$dir/data" --sessions-dir "$dir/sessions" \
+    >"$dir/oxsshd.log" 2>&1 &
+  oxsshd_pid=$!
+  for _ in $(seq 1 40); do
+    if timeout 5 "$oxbin/oxssh" -F "$dir/ssh_config" ox-loop true >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.15
+  done
+  cat "$dir/oxsshd.log" >&2
+  echo "error: oxsshd failed to become ready" >&2
+  exit 1
+}
+
+stop_oxsshd() {
+  if [[ -n "$oxsshd_pid" ]]; then
+    kill "$oxsshd_pid" 2>/dev/null || true
+    wait "$oxsshd_pid" 2>/dev/null || true
+    oxsshd_pid=
+  fi
+}
+
+# Generate synthetic test payloads (> 8 MiB initial credit window + multi-object DAG closure)
+dd if=/dev/urandom of="$dir/random.bin" bs=1M count=10 status=none
+printf '%064d\n' {1..2000} > "$dir/text.txt"
+paths=()
+for f in random.bin text.txt; do
+  paths+=("$("$nixbin/nix" --store "$dir/source" store add "$dir/$f")")
+done
+
+# Build a 3-node dependency closure (leaf -> mid -> top) to exercise non-empty DAG deps
+sys=$("$nixbin/nix" eval --raw --impure --expr 'builtins.currentSystem')
+dag_top=$("$nixbin/nix" --store "$dir/source" build --option sandbox false --no-link --print-out-paths --impure --expr "
+  let
+    leaf = derivation {
+      name = \"oxssh-dag-leaf\";
+      system = \"$sys\";
+      builder = \"/bin/sh\";
+      args = [ \"-c\" \"echo oxssh-dag-leaf-payload > \$out\" ];
+    };
+    mid = derivation {
+      name = \"oxssh-dag-mid\";
+      system = \"$sys\";
+      builder = \"/bin/sh\";
+      args = [ \"-c\" \"echo \${leaf} > \$out\" ];
+    };
+  in derivation {
+    name = \"oxssh-dag-top\";
+    system = \"$sys\";
+    builder = \"/bin/sh\";
+    args = [ \"-c\" \"echo \${mid} > \$out\" ];
+  }
+")
+paths+=("$dag_top")
+
+verify_store() {
+  local target=$1
+  for p in "${paths[@]}"; do
+    cmp "$dir/source$p" "$target$p"
+  done
+  # Verify full transitive closure of dag_top exists and matches
+  while IFS= read -r cp; do
+    [[ -n "$cp" ]] || continue
+    cmp "$dir/source$cp" "$target$cp"
+  done < <("$nixbin/nix" --store "$dir/source" path-info -r "$dag_top")
+}
+
+run_nix() {
+  local name=$1
+  local path_prefix=$2
+  shift 2
+  if ! timeout 120 env PATH="$path_prefix:$nixbin:$PATH" NIX_SSHOPTS="-F $dir/ssh_config" \
+      "$nixbin/nix" --debug "$@" >"$dir/$name.out" 2>"$dir/$name.log"; then
+    echo "FAILED: $name" >&2
+    tail -n 60 "$dir/$name.log" "$dir/$name.out" "$dir/oxsshd.log" 2>/dev/null >&2 || true
+    exit 1
+  fi
+}
+
+echo "=== 1. Plugin registration & localhost fakeSSH ==="
+run_nix "localhost_ping" "$dir/bin-ox" store ping --store "oxssh://localhost?remote-store=$dir/local_ping"
+echo "[PASS] localhost fakeSSH store ping"
+
+echo "=== 2. Mode 2 auto-dispatch push & pull (oxssh-nix-helper on remote PATH) ==="
+start_oxsshd "$dir/bin-remote-helper"
+run_nix "mode2_push" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
+  --to "oxssh://ox-loop?rich-transport=true&remote-store=$dir/mode2_dst" "${paths[@]}"
+grep -q "OxSSH rich transport accepted" "$dir/mode2_push.log"
+grep -q "negotiated feature 'bulk-sideband-v1'" "$dir/mode2_push.log"
+verify_store "$dir/mode2_dst"
+echo "[PASS] Mode 2 auto-dispatch push"
+
+run_nix "mode2_pull" "$dir/bin-ox" copy --no-check-sigs \
+  --from "oxssh://ox-loop?rich-transport=true&remote-store=$dir/mode2_dst" \
+  --to "$dir/mode2_pull" "${paths[@]}"
+grep -q "OxSSH rich transport accepted" "$dir/mode2_pull.log"
+grep -q "negotiated feature 'bulk-sideband-v1'" "$dir/mode2_pull.log"
+verify_store "$dir/mode2_pull"
+echo "[PASS] Mode 2 auto-dispatch pull"
+
+run_nix "mode2_single_add" "$dir/bin-ox" store add \
+  --store "oxssh://ox-loop?rich-transport=true&remote-store=$dir/mode2_single" \
+  "$dir/random.bin"
+added_path=$(tail -n 1 "$dir/mode2_single_add.out" | tr -d '\r')
+cmp "$dir/random.bin" "$dir/mode2_single$added_path"
+echo "[PASS] Mode 2 single-path addToStore ($added_path)"
+
+echo "=== 3. Mode 2 with ControlMaster (max-connections=2) ==="
+run_nix "mode2_mux_push" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
+  --to "oxssh://ox-loop?rich-transport=true&max-connections=2&remote-store=$dir/mode2_mux" "${paths[@]}"
+grep -q "OxSSH rich transport accepted" "$dir/mode2_mux_push.log"
+grep -q "negotiated feature 'bulk-sideband-v1'" "$dir/mode2_mux_push.log"
+verify_store "$dir/mode2_mux"
+echo "[PASS] Mode 2 with ControlMaster"
+
+echo "=== 4. Side-by-side oxssh auto-discovery (ssh is OpenSSH, oxssh is also on PATH) ==="
+run_nix "sidebyside_push" "$dir/bin-sidebyside" copy --no-check-sigs --from "$dir/source" \
+  --to "oxssh://ox-loop?rich-transport=true&remote-store=$dir/sidebyside_dst" "${paths[@]}"
+grep -q "OxSSH rich transport accepted" "$dir/sidebyside_push.log"
+grep -q "negotiated feature 'bulk-sideband-v1'" "$dir/sidebyside_push.log"
+verify_store "$dir/sidebyside_dst"
+echo "[PASS] Side-by-side oxssh binary auto-discovery"
+
+echo "=== 5. Mode 1 SPLICE push + plain pull against stock nix-daemon behind oxsshd ==="
+run_nix "mode1_push" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
+  --to "oxssh://ox-loop?rich-transport=true&remote-store=$dir/mode1_dst&remote-program=$dir/remote-stock-daemon" "${paths[@]}"
+grep -q "OxSSH rich transport accepted" "$dir/mode1_push.log"
+if grep -q "negotiated feature 'bulk-sideband-v1'" "$dir/mode1_push.log"; then
+  echo "unexpected bulk-sideband-v1 against stock nix-daemon" >&2
+  exit 1
+fi
+verify_store "$dir/mode1_dst"
+run_nix "mode1_pull" "$dir/bin-ox" copy --no-check-sigs \
+  --from "oxssh://ox-loop?rich-transport=true&remote-store=$dir/mode1_dst&remote-program=$dir/remote-stock-daemon" \
+  --to "$dir/mode1_pull" "${paths[@]}"
+verify_store "$dir/mode1_pull"
+echo "[PASS] Mode 1 SPLICE push + plain pull against stock nix-daemon"
+
+echo "=== 6. nix build --store oxssh://... ==="
+sys=$("$nixbin/nix" eval --raw --impure --expr 'builtins.currentSystem')
+drv_expr="derivation { name = \"oxssh-plugin-build-test\"; system = \"$sys\"; builder = \"/bin/sh\"; args = [ \"-c\" \"echo built-over-oxssh > \$out\" ]; }"
+run_nix "remote_build" "$dir/bin-ox" build --option sandbox false --no-link --print-out-paths \
+  --store "oxssh://ox-loop?rich-transport=true&remote-store=$dir/build_store" \
+  --impure --expr "$drv_expr"
+built_path=$(tail -n 1 "$dir/remote_build.out" | tr -d '\r')
+if [[ "$built_path" != /nix/store/*-oxssh-plugin-build-test ]]; then
+  echo "FAILED: unexpected built_path='$built_path'" >&2
+  cat "$dir/remote_build.out" >&2
+  tail -n 40 "$dir/remote_build.log" >&2
+  exit 1
+fi
+[[ "$(cat "$dir/build_store$built_path")" == "built-over-oxssh" ]]
+echo "[PASS] nix build --store oxssh://... ($built_path)"
+
+echo "=== 7. OXSSH_RICH=0 and rich-transport=false opt-out ==="
+OXSSH_RICH=0 run_nix "optout_env" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
+  --to "oxssh://ox-loop?remote-store=$dir/optout_env_dst" "${paths[@]}"
+if grep -q "OxSSH rich transport accepted" "$dir/optout_env.log"; then
+  echo "unexpected rich transport when OXSSH_RICH=0" >&2
+  exit 1
+fi
+verify_store "$dir/optout_env_dst"
+
+run_nix "optout_param" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
+  --to "oxssh://ox-loop?rich-transport=false&remote-store=$dir/optout_param_dst" "${paths[@]}"
+if grep -q "OxSSH rich transport accepted" "$dir/optout_param.log"; then
+  echo "unexpected rich transport when rich-transport=false" >&2
+  exit 1
+fi
+verify_store "$dir/optout_param_dst"
+echo "[PASS] OXSSH_RICH=0 and rich-transport=false fallback"
+
+echo "=== 8. Local OpenSSH-only client fallback (no oxssh on PATH) ==="
+if ! timeout 120 env PATH="$dir/bin-openssh:$nixbin" NIX_SSHOPTS="-F $dir/ssh_config" \
+    "$nixbin/nix" --debug copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://ox-loop?remote-store=$dir/local_openssh_dst" "${paths[@]}" \
+    >"$dir/local_openssh_fallback.log" 2>&1; then
+  echo "FAILED: local_openssh_fallback" >&2
+  tail -n 60 "$dir/local_openssh_fallback.log" "$dir/oxsshd.log" 2>/dev/null >&2 || true
+  exit 1
+fi
+if grep -q "OxSSH rich transport accepted" "$dir/local_openssh_fallback.log"; then
+  echo "unexpected rich transport with OpenSSH client" >&2
+  exit 1
+fi
+verify_store "$dir/local_openssh_dst"
+echo "[PASS] Local OpenSSH-only client graceful fallback to ssh-ng"
+
+echo "=== 9. Remote oxsshd with PermitRichTransport no (Decline fallback & strict fail) ==="
+stop_oxsshd
+echo "permit_rich_transport = false" >> "$dir/oxsshd.toml"
+start_oxsshd "$dir/bin-remote-helper"
+
+run_nix "declined_auto" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
+  --to "oxssh://ox-loop?remote-store=$dir/declined_dst" "${paths[@]}"
+grep -q "OxSSH declined or unavailable" "$dir/declined_auto.log"
+verify_store "$dir/declined_dst"
+echo "[PASS] PermitRichTransport=no auto fallback"
+
+if timeout 30 env PATH="$dir/bin-ox:$nixbin:$PATH" NIX_SSHOPTS="-F $dir/ssh_config" \
+    "$nixbin/nix" --debug copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://ox-loop?rich-transport=true&remote-store=$dir/declined_strict" "${paths[@]}" \
+    >"$dir/declined_strict.log" 2>&1; then
+  echo "error: rich-transport=true unexpectedly succeeded when PermitRichTransport=false" >&2
+  exit 1
+fi
+echo "[PASS] PermitRichTransport=no strict rich-transport=true fails cleanly"
+
+stop_oxsshd
+
+if [[ -n "$openssh_sshd" && -x "$openssh_sshd" ]]; then
+  echo "=== 10. Non-OxSSH target (stock OpenSSH sshd) graceful fallback to ssh-ng ==="
+  sshd_port=$((34000 + (RANDOM % 10000)))
+  cat > "$dir/sshd_config" <<EOF
+ListenAddress 127.0.0.1:$sshd_port
+HostKey $dir/host
+AuthorizedKeysFile $dir/user.pub
+PidFile $dir/sshd.pid
+StrictModes no
+UsePAM no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitUserEnvironment no
+SetEnv PATH=$nixbin:/usr/bin:/bin
+EOF
+  "$openssh_sshd" -D -e -f "$dir/sshd_config" >"$dir/sshd.log" 2>&1 &
+  sshd_pid=$!
+  cat >> "$dir/ssh_config" <<EOF
+
+Host openssh-loop
+  HostName 127.0.0.1
+  Port $sshd_port
+  User $(id -un)
+  IdentityFile $dir/user
+  IdentitiesOnly yes
+  BatchMode yes
+  StrictHostKeyChecking accept-new
+  UserKnownHostsFile $dir/known_hosts
+EOF
+  for _ in $(seq 1 40); do
+    if timeout 5 "$oxbin/oxssh" -F "$dir/ssh_config" openssh-loop true >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.15
+  done
+
+  run_nix "openssh_target_push" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://openssh-loop?remote-store=$dir/openssh_target_dst" "${paths[@]}"
+  if grep -q "OxSSH rich transport accepted" "$dir/openssh_target_push.log"; then
+    echo "unexpected rich transport against OpenSSH sshd" >&2
+    exit 1
+  fi
+  verify_store "$dir/openssh_target_dst"
+
+  run_nix "openssh_target_pull" "$dir/bin-ox" copy --no-check-sigs \
+    --from "oxssh://openssh-loop?remote-store=$dir/openssh_target_dst" \
+    --to "$dir/openssh_target_pull" "${paths[@]}"
+  verify_store "$dir/openssh_target_pull"
+  echo "[PASS] Stock OpenSSH sshd target graceful fallback to ssh-ng (push + pull)"
+else
+  echo "[SKIP] stock sshd not found in PATH"
+fi
+
+echo "ALL E2E TESTS PASSED"

@@ -1,0 +1,14 @@
+[package]
+name = "oxssh-nix-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "OxAppTransport v1 protocol engine and lock-free stream bridge for the OxSSH Nix Store plugin"
+repository = "https://github.com/sirati/oxssh-nix-copy-plugin"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+libc = "0.2"
