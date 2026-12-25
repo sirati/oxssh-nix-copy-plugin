@@ -95,7 +95,7 @@ Run the full Nix check suite (Rust unit tests, `rustfmt`/`clippy`, dynamic linka
 nix flake check -L
 ```
 
-You can also run the 10-suite loopback E2E test directly on Linux or macOS without VMs:
+You can also run the 11-suite loopback E2E test directly on Linux or macOS without VMs:
 
 ```bash
 nix run .#e2e-loopback

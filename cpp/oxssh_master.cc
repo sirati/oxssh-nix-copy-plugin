@@ -1,7 +1,7 @@
 #include "oxssh_master.hh"
+#include "oxssh_known_hosts.hh"
 
 #include "nix/store/ssh.hh"
-#include "nix/util/base-n.hh"
 #include "nix/util/current-process.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/util/exec.hh"
@@ -19,18 +19,6 @@ namespace oxssh_nix {
 using namespace nix;
 
 namespace {
-
-std::string parsePublicHostKey(std::string_view host, std::string_view sshPublicHostKey)
-{
-    if (sshPublicHostKey.empty())
-        return {};
-    try {
-        return nix::base64::decode(sshPublicHostKey);
-    } catch (nix::Error & e) {
-        e.addTrace({}, "while decoding ssh public host key for host '%s'", host);
-        throw;
-    }
-}
 
 void checkValidAuthority(const nix::ParsedURL::Authority & authority)
 {
@@ -122,6 +110,10 @@ OxSSHMaster::OxSSHMaster(
     , tmpDir(nix::make_ref<nix::AutoDelete>(nix::createTempDir("", "oxssh-nix", 0700)))
 {
     checkValidAuthority(authority);
+    if (!fakeSSH && !this->sshPublicHostKey.empty()) {
+        hostKeyFile = tmpDir->path() / "host-key";
+        nix::writeFile(*hostKeyFile, formatKnownHostsEntry(this->authority, this->sshPublicHostKey));
+    }
 }
 
 void OxSSHMaster::addCommonSSHOpts(nix::OsStrings & args)
@@ -131,11 +123,10 @@ void OxSSHMaster::addCommonSSHOpts(nix::OsStrings & args)
 
     if (keyFile)
         args.insert(args.end(), {OS_STR("-i"), keyFile->native()});
-    if (!sshPublicHostKey.empty()) {
-        std::filesystem::path fileName = tmpDir->path() / "host-key";
-        nix::writeFile(fileName, authority.host + " " + sshPublicHostKey + "\n");
-        args.insert(args.end(), {OS_STR("-oUserKnownHostsFile=") + fileName.native()});
-    }
+    if (hostKeyFile)
+        args.push_back(
+            OS_STR("-oUserKnownHostsFile=")
+            + nix::string_to_os_string(formatSshQuotedPathOptionValue(hostKeyFile->string())));
     if (compress)
         args.push_back(OS_STR("-C"));
     if (authority.port)
@@ -196,7 +187,7 @@ std::filesystem::path OxSSHMaster::startMaster(const std::string & sshProgram)
                 OS_STR("-M"),
                 OS_STR("-N"),
                 OS_STR("-S"),
-                state->socketPath.native(),
+                nix::string_to_os_string(escapeSshPercentTokens(state->socketPath.string())),
             };
             if (nix::verbosity >= nix::lvlChatty)
                 args.push_back(OS_STR("-v"));
@@ -349,7 +340,10 @@ std::unique_ptr<OxSSHMaster::Connection> OxSSHMaster::startDaemon(
                 };
                 addCommonSSHOpts(args);
                 if (!socketPath.empty())
-                    args.insert(args.end(), {OS_STR("-S"), socketPath.native()});
+                    args.insert(
+                        args.end(),
+                        {OS_STR("-S"),
+                         nix::string_to_os_string(escapeSshPercentTokens(socketPath.string()))});
                 if (offerRichTransport)
                     args.push_back(OS_STR("-oRichTransportFd=3"));
                 if (nix::verbosity >= nix::lvlChatty)

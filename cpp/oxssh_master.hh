@@ -33,6 +33,7 @@ private:
     const std::string explicitSshProgram;
 
     const nix::ref<const nix::AutoDelete> tmpDir;
+    std::optional<std::filesystem::path> hostKeyFile;
 
     struct State
     {

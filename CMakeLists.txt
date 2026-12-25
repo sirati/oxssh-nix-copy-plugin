@@ -98,3 +98,26 @@ install(TARGETS oxssh-nix-store
 install(TARGETS oxssh-nix-helper
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(oxssh-nix-unit-tests
+    cpp/oxssh_known_hosts_test.cc
+  )
+
+  target_include_directories(oxssh-nix-unit-tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/cpp"
+  )
+
+  target_compile_options(oxssh-nix-unit-tests PRIVATE
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+  )
+
+  target_link_libraries(oxssh-nix-unit-tests PRIVATE
+    PkgConfig::NIX_UTIL
+  )
+
+  add_test(NAME oxssh-nix-unit-tests COMMAND oxssh-nix-unit-tests)
+endif()

@@ -130,7 +130,7 @@
           e2e-loopback = {
             type = "app";
             program = "${e2eRunner}/bin/oxssh-nix-copy-plugin-e2e";
-            meta.description = "Run 10-suite loopback E2E tests against oxsshd and stock OpenSSH sshd";
+            meta.description = "Run 11-suite loopback E2E tests against oxsshd and stock OpenSSH sshd";
           };
         }
       );

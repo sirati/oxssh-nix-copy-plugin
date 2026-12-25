@@ -375,4 +375,255 @@ else
   echo "[SKIP] stock sshd not found in PATH"
 fi
 
+echo "=== 11. Non-22 port base64-ssh-public-host-key (StrictHostKeyChecking=yes, empty known_hosts) ==="
+hk_port=$((44000 + (RANDOM % 10000)))
+"$openssh_keygen" -q -t ed25519 -N '' -f "$dir/host_hk"
+"$openssh_keygen" -q -t ed25519 -N '' -f "$dir/host_wrong"
+valid_host_key_b64=$(base64 < "$dir/host_hk.pub" | tr -d '\n')
+wrong_host_key_b64=$(base64 < "$dir/host_wrong.pub" | tr -d '\n')
+
+mkdir -p "$dir/hostkey_home/.config" "$dir/hostkey_cache" "$dir/hostkey_state" \
+  "$dir/hk_probe_home/.config" "$dir/hk_data" "$dir/hk_sessions"
+: > "$dir/empty_known_hosts"
+
+cat > "$dir/ssh_config_strict" <<EOF
+Host *
+  IdentityFile $dir/user
+  IdentitiesOnly yes
+  BatchMode yes
+  StrictHostKeyChecking yes
+  GlobalKnownHostsFile /dev/null
+  UserKnownHostsFile $dir/empty_known_hosts
+EOF
+
+printf '[127.0.0.1]:%s %s\n' "$hk_port" "$(cat "$dir/host_hk.pub")" > "$dir/hk_probe_known_hosts"
+printf '[::1]:%s %s\n' "$hk_port" "$(cat "$dir/host_hk.pub")" >> "$dir/hk_probe_known_hosts"
+
+hk_has_ipv6=1
+cat > "$dir/oxsshd_hk.toml" <<EOF
+listen_addrs = ["127.0.0.1:$hk_port", "[::1]:$hk_port"]
+host_keys = ["$dir/host_hk"]
+authorized_keys_files = ["$dir/user.pub"]
+password_authentication = false
+kbd_interactive_authentication = false
+EOF
+
+start_oxsshd_hk() {
+  PATH="$dir/bin-remote-helper:$PATH" "$oxbin/oxsshd" -D -e -f "$dir/oxsshd_hk.toml" \
+    --single-user --no-privsep --data-dir "$dir/hk_data" --sessions-dir "$dir/hk_sessions" \
+    >"$dir/oxsshd_hk.log" 2>&1 &
+  oxsshd_pid=$!
+  for _ in $(seq 1 40); do
+    if ! kill -0 "$oxsshd_pid" 2>/dev/null; then
+      wait "$oxsshd_pid" 2>/dev/null || true
+      oxsshd_pid=
+      return 1
+    fi
+    if timeout 5 env HOME="$dir/hk_probe_home" XDG_CONFIG_HOME="$dir/hk_probe_home/.config" \
+        "$oxbin/oxssh" -F /dev/null -p "$hk_port" -i "$dir/user" \
+        -oIdentitiesOnly=yes -oBatchMode=yes -oStrictHostKeyChecking=yes \
+        -oGlobalKnownHostsFile=/dev/null -oUserKnownHostsFile="$dir/hk_probe_known_hosts" \
+        "$(id -un)@127.0.0.1" true >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.15
+  done
+  stop_oxsshd
+  return 1
+}
+
+if ! start_oxsshd_hk; then
+  hk_has_ipv6=0
+  cat > "$dir/oxsshd_hk.toml" <<EOF
+listen_addrs = ["127.0.0.1:$hk_port"]
+host_keys = ["$dir/host_hk"]
+authorized_keys_files = ["$dir/user.pub"]
+password_authentication = false
+kbd_interactive_authentication = false
+EOF
+  if ! start_oxsshd_hk; then
+    cat "$dir/oxsshd_hk.log" >&2
+    echo "error: oxsshd_hk failed to become ready" >&2
+    exit 1
+  fi
+fi
+
+run_nix_strict_hk() {
+  local name=$1
+  local path_prefix=$2
+  shift 2
+  timeout 120 env \
+    HOME="$dir/hostkey_home" \
+    XDG_CONFIG_HOME="$dir/hostkey_home/.config" \
+    XDG_CACHE_HOME="$dir/hostkey_cache" \
+    XDG_STATE_HOME="$dir/hostkey_state" \
+    PATH="$path_prefix:$nixbin:$PATH" \
+    NIX_SSHOPTS="-F $dir/ssh_config_strict" \
+    "$nixbin/nix" --debug "$@" >"$dir/$name.out" 2>"$dir/$name.log"
+}
+
+hk_user=$(id -un)
+
+# 11a. Without base64-ssh-public-host-key, empty known_hosts + StrictHostKeyChecking=yes MUST fail
+if run_nix_strict_hk "hk_missing_key" "$dir/bin-ox" \
+    copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://$hk_user@127.0.0.1:$hk_port?rich-transport=true&remote-store=$dir/hk_missing_dst" \
+    "${paths[@]}"; then
+  echo "error: non-22 connection unexpectedly succeeded without base64-ssh-public-host-key" >&2
+  exit 1
+fi
+echo "[PASS] Non-22 port fails closed without host key under StrictHostKeyChecking=yes"
+
+# 11b. Wrong base64-ssh-public-host-key MUST fail closed
+if run_nix_strict_hk "hk_wrong_key" "$dir/bin-ox" \
+    copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://$hk_user@127.0.0.1:$hk_port?base64-ssh-public-host-key=$wrong_host_key_b64&rich-transport=true&remote-store=$dir/hk_wrong_dst" \
+    "${paths[@]}"; then
+  echo "error: wrong base64-ssh-public-host-key unexpectedly succeeded" >&2
+  exit 1
+fi
+echo "[PASS] Non-22 port wrong base64-ssh-public-host-key fails closed"
+
+# 11c. Valid base64-ssh-public-host-key on non-22 IPv4 port MUST succeed (Mode 2)
+if ! run_nix_strict_hk "hk_valid_v4" "$dir/bin-ox" \
+    copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://$hk_user@127.0.0.1:$hk_port?base64-ssh-public-host-key=$valid_host_key_b64&rich-transport=true&remote-store=$dir/hk_v4_dst" \
+    "${paths[@]}"; then
+  echo "FAILED: hk_valid_v4" >&2
+  tail -n 60 "$dir/hk_valid_v4.log" "$dir/hk_valid_v4.out" "$dir/oxsshd_hk.log" 2>/dev/null >&2 || true
+  exit 1
+fi
+grep -q "OxSSH rich transport accepted" "$dir/hk_valid_v4.log"
+grep -q "negotiated feature 'bulk-sideband-v1'" "$dir/hk_valid_v4.log"
+verify_store "$dir/hk_v4_dst"
+echo "[PASS] Non-22 port IPv4 base64-ssh-public-host-key with StrictHostKeyChecking=yes"
+
+# 11d. Valid base64-ssh-public-host-key on non-22 IPv4 port with ControlMaster (max-connections=2)
+if ! run_nix_strict_hk "hk_valid_v4_mux" "$dir/bin-ox" \
+    copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://$hk_user@127.0.0.1:$hk_port?base64-ssh-public-host-key=$valid_host_key_b64&rich-transport=true&max-connections=2&remote-store=$dir/hk_v4_mux_dst" \
+    "${paths[@]}"; then
+  echo "FAILED: hk_valid_v4_mux" >&2
+  tail -n 60 "$dir/hk_valid_v4_mux.log" "$dir/hk_valid_v4_mux.out" "$dir/oxsshd_hk.log" 2>/dev/null >&2 || true
+  exit 1
+fi
+grep -q "OxSSH rich transport accepted" "$dir/hk_valid_v4_mux.log"
+verify_store "$dir/hk_v4_mux_dst"
+echo "[PASS] Non-22 port IPv4 base64-ssh-public-host-key with ControlMaster"
+
+# 11e. Valid base64-ssh-public-host-key on non-22 IPv4 port with stock OpenSSH ssh client
+if ! timeout 120 env \
+    HOME="$dir/hostkey_home" \
+    XDG_CONFIG_HOME="$dir/hostkey_home/.config" \
+    XDG_CACHE_HOME="$dir/hostkey_cache" \
+    XDG_STATE_HOME="$dir/hostkey_state" \
+    PATH="$dir/bin-openssh:$nixbin" \
+    NIX_SSHOPTS="-F $dir/ssh_config_strict" \
+    "$nixbin/nix" --debug copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://$hk_user@127.0.0.1:$hk_port?base64-ssh-public-host-key=$valid_host_key_b64&remote-store=$dir/hk_openssh_dst" \
+    "${paths[@]}" >"$dir/hk_openssh.out" 2>"$dir/hk_openssh.log"; then
+  echo "FAILED: hk_openssh" >&2
+  tail -n 60 "$dir/hk_openssh.log" "$dir/hk_openssh.out" "$dir/oxsshd_hk.log" 2>/dev/null >&2 || true
+  exit 1
+fi
+verify_store "$dir/hk_openssh_dst"
+echo "[PASS] Non-22 port IPv4 base64-ssh-public-host-key with stock OpenSSH client"
+
+# 11f. IPv6 loopback [::1]:<non-22> base64-ssh-public-host-key (valid + wrong key)
+if [[ "$hk_has_ipv6" == 1 ]] && timeout 5 env HOME="$dir/hk_probe_home" XDG_CONFIG_HOME="$dir/hk_probe_home/.config" \
+    "$oxbin/oxssh" -F /dev/null -p "$hk_port" -i "$dir/user" \
+    -oIdentitiesOnly=yes -oBatchMode=yes -oStrictHostKeyChecking=yes \
+    -oGlobalKnownHostsFile=/dev/null -oUserKnownHostsFile="$dir/hk_probe_known_hosts" \
+    "$hk_user@::1" true >/dev/null 2>&1; then
+  if ! run_nix_strict_hk "hk_valid_v6" "$dir/bin-ox" \
+      copy --no-check-sigs --from "$dir/source" \
+      --to "oxssh://$hk_user@[::1]:$hk_port?base64-ssh-public-host-key=$valid_host_key_b64&rich-transport=true&remote-store=$dir/hk_v6_dst" \
+      "${paths[@]}"; then
+    echo "FAILED: hk_valid_v6" >&2
+    tail -n 60 "$dir/hk_valid_v6.log" "$dir/hk_valid_v6.out" "$dir/oxsshd_hk.log" 2>/dev/null >&2 || true
+    exit 1
+  fi
+  grep -q "OxSSH rich transport accepted" "$dir/hk_valid_v6.log"
+  verify_store "$dir/hk_v6_dst"
+  echo "[PASS] Non-22 port IPv6 [::1] base64-ssh-public-host-key with StrictHostKeyChecking=yes"
+
+  if run_nix_strict_hk "hk_wrong_v6" "$dir/bin-ox" \
+      copy --no-check-sigs --from "$dir/source" \
+      --to "oxssh://$hk_user@[::1]:$hk_port?base64-ssh-public-host-key=$wrong_host_key_b64&rich-transport=true&remote-store=$dir/hk_v6_wrong_dst" \
+      "${paths[@]}"; then
+    echo "error: wrong IPv6 base64-ssh-public-host-key unexpectedly succeeded" >&2
+    exit 1
+  fi
+  echo "[PASS] Non-22 port IPv6 [::1] wrong base64-ssh-public-host-key fails closed"
+else
+  echo "[SKIP] IPv6 loopback [::1] unavailable in test environment"
+fi
+
+# 11g. TMPDIR containing space and %h with base64-ssh-public-host-key on non-22 port (oxssh + OpenSSH)
+hk_special_tmpdir="$dir/dir with space %h"
+mkdir -p "$hk_special_tmpdir"
+
+if ! TMPDIR="$hk_special_tmpdir" run_nix_strict_hk "hk_special_tmpdir_ox" "$dir/bin-ox" \
+    copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://$hk_user@127.0.0.1:$hk_port?base64-ssh-public-host-key=$valid_host_key_b64&rich-transport=true&remote-store=$dir/hk_special_ox_dst" \
+    "${paths[@]}"; then
+  echo "FAILED: hk_special_tmpdir_ox" >&2
+  tail -n 60 "$dir/hk_special_tmpdir_ox.log" "$dir/hk_special_tmpdir_ox.out" "$dir/oxsshd_hk.log" 2>/dev/null >&2 || true
+  exit 1
+fi
+grep -q "OxSSH rich transport accepted" "$dir/hk_special_tmpdir_ox.log"
+verify_store "$dir/hk_special_ox_dst"
+echo "[PASS] TMPDIR with space and %h works with oxssh and base64-ssh-public-host-key"
+
+if (( ${#hk_special_tmpdir} < 76 )); then
+  if ! TMPDIR="$hk_special_tmpdir" run_nix_strict_hk "hk_special_tmpdir_ox_mux" "$dir/bin-ox" \
+      copy --no-check-sigs --from "$dir/source" \
+      --to "oxssh://$hk_user@127.0.0.1:$hk_port?base64-ssh-public-host-key=$valid_host_key_b64&rich-transport=true&max-connections=2&remote-store=$dir/hk_special_ox_mux_dst" \
+      "${paths[@]}"; then
+    echo "FAILED: hk_special_tmpdir_ox_mux" >&2
+    tail -n 60 "$dir/hk_special_tmpdir_ox_mux.log" "$dir/hk_special_tmpdir_ox_mux.out" "$dir/oxsshd_hk.log" 2>/dev/null >&2 || true
+    exit 1
+  fi
+  grep -q "OxSSH rich transport accepted" "$dir/hk_special_tmpdir_ox_mux.log"
+  verify_store "$dir/hk_special_ox_mux_dst"
+  echo "[PASS] TMPDIR with space and %h works with oxssh ControlMaster (-S)"
+fi
+
+if ! timeout 120 env \
+    TMPDIR="$hk_special_tmpdir" \
+    HOME="$dir/hostkey_home" \
+    XDG_CONFIG_HOME="$dir/hostkey_home/.config" \
+    XDG_CACHE_HOME="$dir/hostkey_cache" \
+    XDG_STATE_HOME="$dir/hostkey_state" \
+    PATH="$dir/bin-openssh:$nixbin" \
+    NIX_SSHOPTS="-F $dir/ssh_config_strict" \
+    "$nixbin/nix" --debug copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://$hk_user@127.0.0.1:$hk_port?base64-ssh-public-host-key=$valid_host_key_b64&remote-store=$dir/hk_special_openssh_dst" \
+    "${paths[@]}" >"$dir/hk_special_openssh.out" 2>"$dir/hk_special_openssh.log"; then
+  echo "FAILED: hk_special_openssh" >&2
+  tail -n 60 "$dir/hk_special_openssh.log" "$dir/hk_special_openssh.out" "$dir/oxsshd_hk.log" 2>/dev/null >&2 || true
+  exit 1
+fi
+verify_store "$dir/hk_special_openssh_dst"
+echo "[PASS] TMPDIR with space and %h works with stock OpenSSH and base64-ssh-public-host-key"
+
+# 11h. Embedded NUL byte (base64-ssh-public-host-key=AA==) MUST fail cleanly
+if run_nix_strict_hk "hk_nul_key" "$dir/bin-ox" \
+    copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://$hk_user@127.0.0.1:$hk_port?base64-ssh-public-host-key=AA==&rich-transport=true&remote-store=$dir/hk_nul_dst" \
+    "${paths[@]}"; then
+  echo "error: NUL base64-ssh-public-host-key=AA== unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -qi "control character" "$dir/hk_nul_key.log"
+echo "[PASS] base64-ssh-public-host-key=AA== (embedded NUL) rejected cleanly"
+
+# Verify empty_known_hosts and isolated HOME were never populated
+if [[ -s "$dir/empty_known_hosts" || -e "$dir/hostkey_home/.ssh/known_hosts" || -e "$dir/hostkey_home/.config/oxssh/known_hosts" ]]; then
+  echo "error: isolated known_hosts files were unexpectedly created or modified" >&2
+  exit 1
+fi
+
+stop_oxsshd
+
 echo "ALL E2E TESTS PASSED"

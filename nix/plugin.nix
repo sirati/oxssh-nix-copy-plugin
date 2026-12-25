@@ -47,6 +47,13 @@ stdenv.mkDerivation (finalAttrs: {
     (lib.cmakeFeature "OXSSH_BUILT_NIX_VERSION" nixPackage.version)
   ];
 
+  doCheck = true;
+  checkPhase = ''
+    runHook preCheck
+    ctest --output-on-failure
+    runHook postCheck
+  '';
+
   passthru = {
     inherit nixPackage oxssh-nix-ffi;
     pluginFile = "${finalAttrs.finalPackage}/lib/nix/plugins/liboxssh-nix-store${sharedExt}";
