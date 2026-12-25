@@ -43,11 +43,43 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$dir/bin-ox" "$dir/bin-openssh" "$dir/bin-sidebyside" "$dir/bin-remote-helper" "$dir/bin-remote-stock" "$dir/data" "$dir/sessions" "$dir/home" "$dir/cache"
+mkdir -p "$dir/bin-ox" "$dir/bin-openssh" "$dir/bin-sidebyside" "$dir/bin-remote-helper" "$dir/bin-remote-stock" "$dir/data" "$dir/sessions" "$dir/home/.config" "$dir/home/.local/state" "$dir/cache"
 export HOME="$dir/home"
 export XDG_CACHE_HOME="$dir/cache"
 export XDG_CONFIG_HOME="$dir/home/.config"
 export XDG_STATE_HOME="$dir/home/.local/state"
+export NIX_USER_CONF_FILES=""
+
+toml_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '%s' "$s"
+}
+
+write_oxsshd_config() {
+  local cfg_path=$1
+  local listen_addrs_toml=$2
+  local host_key=$3
+  local remote_path=$4
+  local permit_rich=${5:-true}
+  cat > "$cfg_path" <<EOF
+listen_addrs = [$listen_addrs_toml]
+host_keys = ["$(toml_escape "$host_key")"]
+authorized_keys_files = ["$(toml_escape "$dir/user.pub")"]
+password_authentication = false
+kbd_interactive_authentication = false
+permit_rich_transport = $permit_rich
+
+[set_env]
+PATH = "$(toml_escape "$remote_path")"
+HOME = "$(toml_escape "$dir/home")"
+XDG_CONFIG_HOME = "$(toml_escape "$dir/home/.config")"
+XDG_CACHE_HOME = "$(toml_escape "$dir/cache")"
+XDG_STATE_HOME = "$(toml_escape "$dir/home/.local/state")"
+NIX_USER_CONF_FILES = ""
+EOF
+}
 
 # Local PATH variants:
 # 1. bin-ox: `ssh` -> oxssh (drop-in)
@@ -59,22 +91,32 @@ ln -s "$(command -v sh)" "$dir/bin-openssh/sh"
 ln -s "$(realpath "$openssh_ssh")" "$dir/bin-sidebyside/ssh"
 ln -s "$oxbin/oxssh" "$dir/bin-sidebyside/oxssh"
 
-# Remote helper wrappers (deterministic PATH without mutating host)
-cat > "$dir/remote-helper-wrapper" <<EOF
-#!/bin/sh
-exec "$helper_bin" "\$@"
-EOF
-chmod +x "$dir/remote-helper-wrapper"
-
-cat > "$dir/remote-stock-daemon" <<EOF
+# Remote helper wrappers (deterministic PATH + isolated NIX_CONFIG without mutating host)
+nix_daemon_bin="$nixbin/nix-daemon"
+nix_daemon_sq=${nix_daemon_bin//\'/\'\\\'\'}
+{
+  cat <<'EOF'
 #!/bin/sh
 export OXSSH_RICH=0
-exec "$nixbin/nix-daemon" "\$@"
 EOF
+  printf "exec '%s' \"\$@\"\n" "$nix_daemon_sq"
+} > "$dir/remote-stock-daemon"
 chmod +x "$dir/remote-stock-daemon"
 
-# Put helper + nix-daemon in bin-remote-helper so auto-dispatch finds oxssh-nix-helper
-ln -s "$helper_bin" "$dir/bin-remote-helper/oxssh-nix-helper"
+# Put helper wrapper + nix-daemon in bin-remote-helper so auto-dispatch finds oxssh-nix-helper
+# with isolated NIX_CONFIG (avoids host /etc/nix/machines remote builders during Suite 6).
+helper_bin_sq=${helper_bin//\'/\'\\\'\'}
+{
+  cat <<'EOF'
+#!/bin/sh
+export NIX_CONFIG="experimental-features = nix-command
+sandbox = false
+substituters =
+builders ="
+EOF
+  printf "exec '%s' \"\$@\"\n" "$helper_bin_sq"
+} > "$dir/bin-remote-helper/oxssh-nix-helper"
+chmod +x "$dir/bin-remote-helper/oxssh-nix-helper"
 ln -s "$nixbin/nix-daemon" "$dir/bin-remote-helper/nix-daemon"
 ln -s "$nixbin/nix-daemon" "$dir/bin-remote-stock/nix-daemon"
 
@@ -89,28 +131,24 @@ unset OXSSH_RICH OXSSH_RICH_FD OXSSH_APP_TRANSPORT_SOCK
 "$openssh_keygen" -q -t ed25519 -N '' -f "$dir/user"
 
 ox_port=$((24000 + (RANDOM % 10000)))
-cat > "$dir/oxsshd.toml" <<EOF
-listen_addrs = ["127.0.0.1:$ox_port"]
-host_keys = ["$dir/host"]
-authorized_keys_files = ["$dir/user.pub"]
-password_authentication = false
-kbd_interactive_authentication = false
-EOF
 
 cat > "$dir/ssh_config" <<EOF
 Host ox-loop
   HostName 127.0.0.1
   Port $ox_port
   User $(id -un)
-  IdentityFile $dir/user
+  IdentityFile "$dir/user"
   IdentitiesOnly yes
   BatchMode yes
   StrictHostKeyChecking accept-new
-  UserKnownHostsFile $dir/known_hosts
+  UserKnownHostsFile "$dir/known_hosts"
 EOF
 
 start_oxsshd() {
   local extra_path=$1
+  local permit_rich=${2:-true}
+  local remote_path="$extra_path:$nixbin:$(dirname "$(command -v sh)"):/usr/bin:/bin"
+  write_oxsshd_config "$dir/oxsshd.toml" "\"127.0.0.1:$ox_port\"" "$dir/host" "$remote_path" "$permit_rich"
   PATH="$extra_path:$PATH" "$oxbin/oxsshd" -D -e -f "$dir/oxsshd.toml" \
     --single-user --no-privsep --data-dir "$dir/data" --sessions-dir "$dir/sessions" \
     >"$dir/oxsshd.log" 2>&1 &
@@ -197,6 +235,24 @@ echo "[PASS] localhost fakeSSH store ping"
 
 echo "=== 2. Mode 2 auto-dispatch push & pull (oxssh-nix-helper on remote PATH) ==="
 start_oxsshd "$dir/bin-remote-helper"
+remote_env_out=$(timeout 10 "$oxbin/oxssh" -F "$dir/ssh_config" ox-loop env)
+for expected_var in \
+  "HOME=$dir/home" \
+  "XDG_CONFIG_HOME=$dir/home/.config" \
+  "XDG_CACHE_HOME=$dir/cache" \
+  "XDG_STATE_HOME=$dir/home/.local/state" \
+  "NIX_USER_CONF_FILES="; do
+  if ! grep -Fxq -- "$expected_var" <<<"$remote_env_out"; then
+    echo "error: remote oxsshd environment missing expected entry: $expected_var" >&2
+    printf '%s\n' "$remote_env_out" >&2
+    exit 1
+  fi
+done
+remote_path_seen=$(grep -m1 '^PATH=' <<<"$remote_env_out" | cut -d= -f2-)
+if [[ ":$remote_path_seen:" != *":$dir/bin-remote-helper:"* ]]; then
+  echo "error: remote oxsshd PATH missing $dir/bin-remote-helper (got: $remote_path_seen)" >&2
+  exit 1
+fi
 run_nix "mode2_push" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
   --to "oxssh://ox-loop?rich-transport=true&remote-store=$dir/mode2_dst" "${paths[@]}"
 grep -q "OxSSH rich transport accepted" "$dir/mode2_push.log"
@@ -302,8 +358,7 @@ echo "[PASS] Local OpenSSH-only client graceful fallback to ssh-ng"
 
 echo "=== 9. Remote oxsshd with PermitRichTransport no (Decline fallback & strict fail) ==="
 stop_oxsshd
-echo "permit_rich_transport = false" >> "$dir/oxsshd.toml"
-start_oxsshd "$dir/bin-remote-helper"
+start_oxsshd "$dir/bin-remote-helper" false
 
 run_nix "declined_auto" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
   --to "oxssh://ox-loop?remote-store=$dir/declined_dst" "${paths[@]}"
@@ -327,15 +382,15 @@ if [[ -n "$openssh_sshd" && -x "$openssh_sshd" ]]; then
   sshd_port=$((34000 + (RANDOM % 10000)))
   cat > "$dir/sshd_config" <<EOF
 ListenAddress 127.0.0.1:$sshd_port
-HostKey $dir/host
-AuthorizedKeysFile $dir/user.pub
-PidFile $dir/sshd.pid
+HostKey "$dir/host"
+AuthorizedKeysFile "$dir/user.pub"
+PidFile "$dir/sshd.pid"
 StrictModes no
 UsePAM no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitUserEnvironment no
-SetEnv PATH=$nixbin:/usr/bin:/bin
+SetEnv "PATH=$nixbin:/usr/bin:/bin" "HOME=$dir/home" "XDG_CONFIG_HOME=$dir/home/.config" "XDG_CACHE_HOME=$dir/cache" "XDG_STATE_HOME=$dir/home/.local/state" "NIX_USER_CONF_FILES="
 EOF
   "$openssh_sshd" -D -e -f "$dir/sshd_config" >"$dir/sshd.log" 2>&1 &
   sshd_pid=$!
@@ -345,11 +400,11 @@ Host openssh-loop
   HostName 127.0.0.1
   Port $sshd_port
   User $(id -un)
-  IdentityFile $dir/user
+  IdentityFile "$dir/user"
   IdentitiesOnly yes
   BatchMode yes
   StrictHostKeyChecking accept-new
-  UserKnownHostsFile $dir/known_hosts
+  UserKnownHostsFile "$dir/known_hosts"
 EOF
   for _ in $(seq 1 40); do
     if timeout 5 "$oxbin/oxssh" -F "$dir/ssh_config" openssh-loop true >/dev/null 2>&1; then
@@ -388,27 +443,21 @@ mkdir -p "$dir/hostkey_home/.config" "$dir/hostkey_cache" "$dir/hostkey_state" \
 
 cat > "$dir/ssh_config_strict" <<EOF
 Host *
-  IdentityFile $dir/user
+  IdentityFile "$dir/user"
   IdentitiesOnly yes
   BatchMode yes
   StrictHostKeyChecking yes
   GlobalKnownHostsFile /dev/null
-  UserKnownHostsFile $dir/empty_known_hosts
+  UserKnownHostsFile "$dir/empty_known_hosts"
 EOF
 
 printf '[127.0.0.1]:%s %s\n' "$hk_port" "$(cat "$dir/host_hk.pub")" > "$dir/hk_probe_known_hosts"
 printf '[::1]:%s %s\n' "$hk_port" "$(cat "$dir/host_hk.pub")" >> "$dir/hk_probe_known_hosts"
 
-hk_has_ipv6=1
-cat > "$dir/oxsshd_hk.toml" <<EOF
-listen_addrs = ["127.0.0.1:$hk_port", "[::1]:$hk_port"]
-host_keys = ["$dir/host_hk"]
-authorized_keys_files = ["$dir/user.pub"]
-password_authentication = false
-kbd_interactive_authentication = false
-EOF
-
 start_oxsshd_hk() {
+  local listen_addrs_toml=$1
+  local remote_path="$dir/bin-remote-helper:$nixbin:$(dirname "$(command -v sh)"):/usr/bin:/bin"
+  write_oxsshd_config "$dir/oxsshd_hk.toml" "$listen_addrs_toml" "$dir/host_hk" "$remote_path" true
   PATH="$dir/bin-remote-helper:$PATH" "$oxbin/oxsshd" -D -e -f "$dir/oxsshd_hk.toml" \
     --single-user --no-privsep --data-dir "$dir/hk_data" --sessions-dir "$dir/hk_sessions" \
     >"$dir/oxsshd_hk.log" 2>&1 &
@@ -432,16 +481,10 @@ start_oxsshd_hk() {
   return 1
 }
 
-if ! start_oxsshd_hk; then
+hk_has_ipv6=1
+if ! start_oxsshd_hk "\"127.0.0.1:$hk_port\", \"[::1]:$hk_port\""; then
   hk_has_ipv6=0
-  cat > "$dir/oxsshd_hk.toml" <<EOF
-listen_addrs = ["127.0.0.1:$hk_port"]
-host_keys = ["$dir/host_hk"]
-authorized_keys_files = ["$dir/user.pub"]
-password_authentication = false
-kbd_interactive_authentication = false
-EOF
-  if ! start_oxsshd_hk; then
+  if ! start_oxsshd_hk "\"127.0.0.1:$hk_port\""; then
     cat "$dir/oxsshd_hk.log" >&2
     echo "error: oxsshd_hk failed to become ready" >&2
     exit 1

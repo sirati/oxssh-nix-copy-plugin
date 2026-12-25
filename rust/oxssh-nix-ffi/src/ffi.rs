@@ -26,6 +26,19 @@ pub struct CProbeResult {
     pub program_path: *mut c_char,
 }
 
+impl CProbeResult {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            supported: false,
+            version: 0,
+            has_splice: false,
+            has_objects: false,
+            has_fdpass: false,
+            program_path: ptr::null_mut(),
+        }
+    }
+}
+
 #[repr(C)]
 pub struct CAcceptInfo {
     pub version: u8,
@@ -36,6 +49,21 @@ pub struct CAcceptInfo {
     pub max_rx_ram: u64,
     pub path_count: u16,
     pub initial_credit: u64,
+}
+
+impl CAcceptInfo {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            version: 0,
+            has_splice: false,
+            has_objects: false,
+            has_fdpass: false,
+            max_tx_ram: 0,
+            max_rx_ram: 0,
+            path_count: 0,
+            initial_credit: 0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -66,12 +94,33 @@ pub struct CEvent {
     pub data_len: usize,
 }
 
+impl CEvent {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            kind: CEventKind::None,
+            obj_id: 0,
+            offset: 0,
+            has_total_len: false,
+            total_len: 0,
+            delivery_mode: 0,
+            prio: 0,
+            ok: false,
+            blake3: [0u8; 32],
+            data: ptr::null_mut(),
+            data_len: 0,
+        }
+    }
+}
+
 pub(crate) unsafe fn write_err(err_buf: *mut c_char, err_cap: usize, msg: &str) {
     if err_buf.is_null() || err_cap == 0 {
         return;
     }
     let bytes = msg.as_bytes();
-    let take = bytes.len().min(err_cap - 1);
+    let mut take = bytes.len().min(err_cap - 1);
+    while take > 0 && !msg.is_char_boundary(take) {
+        take -= 1;
+    }
     // SAFETY: Caller guarantees `err_buf` is valid for `err_cap` writable bytes.
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), err_buf, take);
@@ -125,6 +174,8 @@ pub unsafe extern "C" fn oxssh_ffi_resolve_ssh_program(
         unsafe { write_err(err_buf, err_cap, "out_result is null") };
         return FfiStatus::InvalidArg;
     }
+    // SAFETY: `out_result` is non-null and writable.
+    unsafe { *out_result = CProbeResult::empty() };
     let explicit = if explicit_program.is_null() {
         None
     } else {
@@ -188,6 +239,7 @@ pub unsafe extern "C" fn oxssh_ffi_client_handshake(
     err_buf: *mut c_char,
     err_cap: usize,
 ) -> FfiStatus {
+    let owned_rich = sys::take_raw_fd(rich_fd);
     if out_bridge.is_null() {
         // SAFETY: Validated inside `write_err`.
         unsafe { write_err(err_buf, err_cap, "out_bridge is null") };
@@ -196,7 +248,7 @@ pub unsafe extern "C" fn oxssh_ffi_client_handshake(
     // SAFETY: `out_bridge` is non-null.
     unsafe { *out_bridge = ptr::null_mut() };
 
-    let owned_rich = match sys::take_raw_fd(rich_fd) {
+    let owned_rich = match owned_rich {
         Ok(fd) => fd,
         Err(err) => {
             // SAFETY: Validated inside `write_err`.
@@ -248,7 +300,12 @@ pub unsafe extern "C" fn oxssh_ffi_client_accept_info(
     bridge: *const OxsshClientBridge,
     out_info: *mut CAcceptInfo,
 ) {
-    if bridge.is_null() || out_info.is_null() {
+    if out_info.is_null() {
+        return;
+    }
+    // SAFETY: `out_info` is non-null and writable.
+    unsafe { *out_info = CAcceptInfo::empty() };
+    if bridge.is_null() {
         return;
     }
     // SAFETY: Both pointers are non-null and valid.
@@ -280,6 +337,10 @@ pub unsafe extern "C" fn oxssh_ffi_client_acquire(
     err_buf: *mut c_char,
     err_cap: usize,
 ) -> FfiStatus {
+    if !out_channel.is_null() {
+        // SAFETY: `out_channel` is non-null.
+        unsafe { *out_channel = ptr::null_mut() };
+    }
     if bridge.is_null() || out_channel.is_null() {
         // SAFETY: Validated inside `write_err`.
         unsafe { write_err(err_buf, err_cap, "null argument to acquire") };
@@ -376,14 +437,13 @@ pub unsafe extern "C" fn oxssh_ffi_daemon_destroy(channel: *mut OxsshChannel) {
     }
 }
 
-pub(crate) fn vec_into_raw(mut v: Vec<u8>) -> (*mut u8, usize) {
+pub(crate) fn vec_into_raw(v: Vec<u8>) -> (*mut u8, usize) {
     if v.is_empty() {
         return (ptr::null_mut(), 0);
     }
-    v.shrink_to_fit();
-    let len = v.len();
-    let ptr = v.as_mut_ptr();
-    std::mem::forget(v);
+    let boxed: Box<[u8]> = v.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed).cast::<u8>();
     (ptr, len)
 }
 
@@ -392,12 +452,13 @@ pub unsafe extern "C" fn oxssh_ffi_event_free(event: *mut CEvent) {
     if event.is_null() {
         return;
     }
-    // SAFETY: `data` was allocated by `vec_into_raw` with capacity == len.
+    // SAFETY: `data` was allocated via `Box<[u8]>` in `vec_into_raw` with exact length `len`.
     unsafe {
         let ptr = (*event).data;
         let len = (*event).data_len;
         if !ptr.is_null() && len > 0 {
-            drop(Vec::from_raw_parts(ptr, len, len));
+            let slice = ptr::slice_from_raw_parts_mut(ptr, len);
+            drop(Box::from_raw(slice));
         }
         (*event).data = ptr::null_mut();
         (*event).data_len = 0;

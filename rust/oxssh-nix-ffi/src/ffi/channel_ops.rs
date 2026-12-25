@@ -2,7 +2,6 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::ptr;
 
 use super::{
     CEvent, CEventKind, InterruptFn, PeerReadyFn, make_interrupt_check, map_result, str_slice,
@@ -376,6 +375,9 @@ pub unsafe extern "C" fn oxssh_ffi_chan_wait_for_credit(
                 let mut cb_err = [0 as c_char; 512];
                 let rc = unsafe { cb(peer_ctx, cb_err.as_mut_ptr(), cb_err.len()) };
                 if rc != 0 {
+                    if let Some(last) = cb_err.last_mut() {
+                        *last = 0;
+                    }
                     let msg = unsafe { CStr::from_ptr(cb_err.as_ptr()) }
                         .to_string_lossy()
                         .into_owned();
@@ -403,25 +405,17 @@ pub unsafe extern "C" fn oxssh_ffi_chan_recv_event(
     err_buf: *mut c_char,
     err_cap: usize,
 ) -> FfiStatus {
+    if !out_event.is_null() {
+        // SAFETY: `out_event` is non-null and writable.
+        unsafe { *out_event = CEvent::empty() };
+    }
     if channel.is_null() || out_event.is_null() {
         unsafe { write_err(err_buf, err_cap, "null argument to recv_event") };
         return FfiStatus::InvalidArg;
     }
     let c = unsafe { &mut *channel };
     let check = make_interrupt_check(interrupt_fn, interrupt_ctx);
-    let mut ev = CEvent {
-        kind: CEventKind::None,
-        obj_id: 0,
-        offset: 0,
-        has_total_len: false,
-        total_len: 0,
-        delivery_mode: 0,
-        prio: 0,
-        ok: false,
-        blake3: [0u8; 32],
-        data: ptr::null_mut(),
-        data_len: 0,
-    };
+    let mut ev = CEvent::empty();
 
     match c.recv_event(block, &check) {
         Ok(None) => {
@@ -506,6 +500,7 @@ pub unsafe extern "C" fn oxssh_ffi_chan_recv_event(
                 }
                 other => {
                     unsafe {
+                        *out_event = ev;
                         write_err(
                             err_buf,
                             err_cap,

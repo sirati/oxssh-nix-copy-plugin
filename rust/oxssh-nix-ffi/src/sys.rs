@@ -12,8 +12,47 @@ pub fn no_interrupt() -> bool {
     false
 }
 
+#[derive(Debug)]
+pub struct IoProgressError {
+    pub error: Error,
+    pub partial: bool,
+}
+
 fn last_errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+pub(crate) fn set_nosigpipe(fd: RawFd) {
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        if fd >= 0 {
+            let one: libc::c_int = 1;
+            // SAFETY: Best-effort `setsockopt(SO_NOSIGPIPE)` on a socket fd.
+            unsafe {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_NOSIGPIPE,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = fd;
+    }
 }
 
 pub fn set_cloexec(fd: RawFd) -> Result<()> {
@@ -149,6 +188,7 @@ pub fn connect_unix_socket(path: &str) -> Result<OwnedFd> {
         let fd = OwnedFd::from_raw_fd(raw);
         #[cfg(not(target_os = "linux"))]
         set_cloexec(fd.as_raw_fd())?;
+        set_nosigpipe(fd.as_raw_fd());
 
         let mut addr: libc::sockaddr_un = std::mem::zeroed();
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -162,13 +202,23 @@ pub fn connect_unix_socket(path: &str) -> Result<OwnedFd> {
             bytes.len(),
         );
         let addr_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-        if libc::connect(
-            fd.as_raw_fd(),
-            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
-            addr_len,
-        ) != 0
-        {
-            return Err(Error::Io(io::Error::last_os_error().to_string()));
+        loop {
+            if libc::connect(
+                fd.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            ) == 0
+            {
+                break;
+            }
+            let err = last_errno();
+            if err == libc::EINTR {
+                continue;
+            }
+            if err == libc::EISCONN {
+                break;
+            }
+            return Err(Error::Io(io::Error::from_raw_os_error(err).to_string()));
         }
         Ok(fd)
     }
@@ -192,10 +242,16 @@ pub fn shutdown_fd(fd: RawFd, how: libc::c_int) {
 }
 
 pub fn poll_slice(pfds: &mut [libc::pollfd], timeout_ms: i32) -> Result<usize> {
+    for p in pfds.iter_mut() {
+        p.revents = 0;
+    }
     // SAFETY: `pfds` is a valid mutable slice of initialized `libc::pollfd`.
     let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
     if rc < 0 {
         if last_errno() == libc::EINTR {
+            for p in pfds.iter_mut() {
+                p.revents = 0;
+            }
             return Ok(0);
         }
         return Err(Error::Io(io::Error::last_os_error().to_string()));
@@ -237,88 +293,173 @@ pub fn has_readable(fd: RawFd) -> bool {
     if fd < 0 {
         return false;
     }
-    match poll_two(fd, libc::POLLIN, None, 0) {
-        Ok((rev, _)) => (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0,
-        Err(_) => true,
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` is a valid initialized `pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            if last_errno() == libc::EINTR {
+                continue;
+            }
+            return true;
+        }
+        return (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+            != 0;
     }
 }
 
-pub fn send_all_socket(
+pub fn send_all_socket_tracked(
     fd: RawFd,
     mut buf: &[u8],
     is_interrupted: InterruptCheck<'_>,
-) -> Result<()> {
+) -> std::result::Result<(), IoProgressError> {
     if fd < 0 {
-        return Err(Error::Io("rich transport socket is closed".into()));
+        return Err(IoProgressError {
+            error: Error::Io("rich transport socket is closed".into()),
+            partial: false,
+        });
     }
+    let mut sent = 0usize;
     while !buf.is_empty() {
         if is_interrupted() {
-            return Err(Error::Interrupted);
+            return Err(IoProgressError {
+                error: Error::Interrupted,
+                partial: sent > 0,
+            });
         }
-        #[cfg(target_os = "linux")]
-        let n = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), libc::MSG_NOSIGNAL) };
-        #[cfg(not(target_os = "linux"))]
-        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        let flags = libc::MSG_DONTWAIT;
+        // SAFETY: Reading within `buf` on a socket fd.
+        let n = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), flags) };
         if n < 0 {
             let err = last_errno();
             if err == libc::EINTR {
                 continue;
             }
             if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
-                let _ = poll_two(fd, libc::POLLOUT, None, 50)?;
+                if let Err(poll_err) = poll_two(fd, libc::POLLOUT, None, 50) {
+                    return Err(IoProgressError {
+                        error: poll_err,
+                        partial: sent > 0,
+                    });
+                }
                 continue;
             }
-            return Err(Error::Io(io::Error::from_raw_os_error(err).to_string()));
+            return Err(IoProgressError {
+                error: Error::Io(io::Error::from_raw_os_error(err).to_string()),
+                partial: sent > 0,
+            });
         }
         if n == 0 {
-            return Err(Error::Eof(
-                "OxSSH rich transport socket closed during write".into(),
-            ));
+            return Err(IoProgressError {
+                error: Error::Eof("OxSSH rich transport socket closed during write".into()),
+                partial: sent > 0,
+            });
         }
+        sent += n as usize;
         buf = &buf[n as usize..];
     }
     Ok(())
 }
 
-pub fn recv_exact(fd: RawFd, dst: &mut [u8], is_interrupted: InterruptCheck<'_>) -> Result<()> {
+pub fn send_all_socket(fd: RawFd, buf: &[u8], is_interrupted: InterruptCheck<'_>) -> Result<()> {
+    send_all_socket_tracked(fd, buf, is_interrupted).map_err(|e| e.error)
+}
+
+pub fn recv_exact_tracked(
+    fd: RawFd,
+    dst: &mut [u8],
+    is_interrupted: InterruptCheck<'_>,
+) -> std::result::Result<(), IoProgressError> {
     if fd < 0 {
-        return Err(Error::Eof("OxSSH rich transport socket is closed".into()));
+        return Err(IoProgressError {
+            error: Error::Eof("OxSSH rich transport socket is closed".into()),
+            partial: false,
+        });
     }
-    let mut got = 0;
+    let mut got = 0usize;
     while got < dst.len() {
         if is_interrupted() {
-            return Err(Error::Interrupted);
+            return Err(IoProgressError {
+                error: Error::Interrupted,
+                partial: got > 0,
+            });
         }
-        let (rev, _) = poll_two(fd, libc::POLLIN, None, 50)?;
+        let (rev, _) = match poll_two(fd, libc::POLLIN, None, 50) {
+            Ok(r) => r,
+            Err(error) => {
+                return Err(IoProgressError {
+                    error,
+                    partial: got > 0,
+                });
+            }
+        };
         if rev == 0 {
             continue;
         }
         // SAFETY: Writing within `dst[got..]`.
-        let n = unsafe { libc::read(fd, dst[got..].as_mut_ptr().cast(), dst.len() - got) };
+        let n = unsafe {
+            libc::recv(
+                fd,
+                dst[got..].as_mut_ptr().cast(),
+                dst.len() - got,
+                libc::MSG_DONTWAIT,
+            )
+        };
         if n < 0 {
             let err = last_errno();
             if err == libc::EINTR || err == libc::EAGAIN || err == libc::EWOULDBLOCK {
                 continue;
             }
-            return Err(Error::Io(io::Error::from_raw_os_error(err).to_string()));
+            return Err(IoProgressError {
+                error: Error::Io(io::Error::from_raw_os_error(err).to_string()),
+                partial: got > 0,
+            });
         }
         if n == 0 {
-            return Err(Error::Eof(
-                "OxSSH rich transport closed unexpectedly".into(),
-            ));
+            return Err(IoProgressError {
+                error: Error::Eof("OxSSH rich transport closed unexpectedly".into()),
+                partial: got > 0,
+            });
         }
         got += n as usize;
     }
     Ok(())
 }
 
+pub fn recv_exact(fd: RawFd, dst: &mut [u8], is_interrupted: InterruptCheck<'_>) -> Result<()> {
+    recv_exact_tracked(fd, dst, is_interrupted).map_err(|e| e.error)
+}
+
 pub fn write_byte_nonblocking(fd: RawFd, byte: u8) {
     if fd < 0 {
         return;
     }
-    // SAFETY: Writing 1 byte from a valid stack address to a non-blocking pipe fd.
-    unsafe {
-        let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+    loop {
+        // SAFETY: Writing 1 byte from a valid stack address to a non-blocking pipe fd.
+        let rc = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+        if rc < 0 && last_errno() == libc::EINTR {
+            continue;
+        }
+        return;
     }
 }
 

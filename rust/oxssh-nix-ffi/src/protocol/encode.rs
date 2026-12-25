@@ -77,6 +77,20 @@ pub fn encode_frame_into(
     dst: &mut Vec<u8>,
 ) -> Result<()> {
     let start = dst.len();
+    let res = encode_frame_inner(seq, flags, record, dst, start);
+    if res.is_err() {
+        dst.truncate(start);
+    }
+    res
+}
+
+fn encode_frame_inner(
+    seq: u64,
+    flags: u16,
+    record: &RichRecord,
+    dst: &mut Vec<u8>,
+    start: usize,
+) -> Result<()> {
     dst.extend_from_slice(&[0u8; RICH_FRAME_PREFIX_BYTES]);
     put_u8(dst, APP_TRANSPORT_VERSION);
     put_u8(dst, record_tag(record));

@@ -52,6 +52,7 @@ pub struct OxsshChannel {
 
 impl OxsshChannel {
     pub fn from_owned_fd(fd: OwnedFd) -> Self {
+        sys::set_nosigpipe(fd.as_raw_fd());
         Self {
             fd: Some(fd),
             good: true,
@@ -114,15 +115,19 @@ impl OxsshChannel {
         }
         self.encode_buf.clear();
         encode_frame_into(self.tx_seq, 0, record, &mut self.encode_buf)?;
-        self.tx_seq = self.tx_seq.wrapping_add(1);
         let fd = self.raw_fd();
-        if let Err(err) = sys::send_all_socket(fd, &self.encode_buf, is_interrupted) {
-            if !matches!(err, Error::Interrupted) {
-                self.mark_bad();
+        match sys::send_all_socket_tracked(fd, &self.encode_buf, is_interrupted) {
+            Ok(()) => {
+                self.tx_seq = self.tx_seq.wrapping_add(1);
+                Ok(())
             }
-            return Err(err);
+            Err(err) => {
+                if err.partial || !matches!(err.error, Error::Interrupted) {
+                    self.mark_bad();
+                }
+                Err(err.error)
+            }
         }
-        Ok(())
     }
 
     pub fn send_stream_data(
@@ -191,11 +196,11 @@ impl OxsshChannel {
     pub fn read_frame_blocking(&mut self, is_interrupted: InterruptCheck<'_>) -> Result<RichFrame> {
         let fd = self.raw_fd();
         let mut len_buf = [0u8; RICH_FRAME_PREFIX_BYTES];
-        if let Err(err) = sys::recv_exact(fd, &mut len_buf, is_interrupted) {
-            if !matches!(err, Error::Interrupted) {
+        if let Err(err) = sys::recv_exact_tracked(fd, &mut len_buf, is_interrupted) {
+            if err.partial || !matches!(err.error, Error::Interrupted) {
                 self.mark_bad();
             }
-            return Err(err);
+            return Err(err.error);
         }
         let body_len = u32::from_be_bytes(len_buf) as usize;
         if !(RICH_FRAME_HEADER_BYTES..=MAX_RICH_RECORD_BYTES).contains(&body_len) {
@@ -204,11 +209,12 @@ impl OxsshChannel {
                 "invalid OxAppTransport frame body length {body_len}"
             )));
         }
+        #[cfg(test)]
+        test_hooks::notify_frame_prefix_read(fd);
         let mut body = vec![0u8; body_len];
         if let Err(err) = sys::recv_exact(fd, &mut body, is_interrupted) {
-            if !matches!(err, Error::Interrupted) {
-                self.mark_bad();
-            }
+            // The 4-byte length prefix was already consumed, so any failure desyncs framing.
+            self.mark_bad();
             return Err(err);
         }
         match decode_frame_body(&body) {
@@ -284,6 +290,21 @@ impl OxsshChannel {
         Ok(())
     }
 
+    /// Drain readable control frames, stopping cleanly between frames once
+    /// `should_stop()` becomes true while bounding any in-progress frame read
+    /// with `is_interrupted`.
+    pub(crate) fn drain_controls_until(
+        &mut self,
+        should_stop: InterruptCheck<'_>,
+        is_interrupted: InterruptCheck<'_>,
+    ) -> Result<()> {
+        while self.good && !should_stop() && sys::has_readable(self.raw_fd()) {
+            let frame = self.read_frame_blocking(is_interrupted)?;
+            self.apply_control_or_queue(frame.record)?;
+        }
+        Ok(())
+    }
+
     pub fn wait_for_credit<F>(
         &mut self,
         needed_bytes: u64,
@@ -312,10 +333,11 @@ impl OxsshChannel {
                 .filter(|&p| p >= 0)
                 .map(|p| (p, libc::POLLIN));
             let (rev0, rev1) = sys::poll_two(fd, libc::POLLIN, peer, 50)?;
-            if peer.is_some() && (rev1 & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let ready_mask = libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+            if peer.is_some() && (rev1 & ready_mask) != 0 {
                 on_peer_ready()?;
             }
-            if (rev0 & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            if (rev0 & ready_mask) != 0 {
                 self.drain_controls(is_interrupted)?;
             }
         }
@@ -396,4 +418,48 @@ fn take_inherited_rich_fd() -> Option<OwnedFd> {
     let owned = sys::take_raw_fd(fd).ok()?;
     let _ = sys::set_cloexec(owned.as_raw_fd());
     Some(owned)
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::collections::HashMap;
+    use std::os::fd::RawFd;
+    use std::sync::{Mutex, OnceLock, mpsc};
+
+    fn prefix_hooks() -> &'static Mutex<HashMap<RawFd, mpsc::Sender<()>>> {
+        static HOOKS: OnceLock<Mutex<HashMap<RawFd, mpsc::Sender<()>>>> = OnceLock::new();
+        HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) struct FramePrefixHookGuard {
+        fd: RawFd,
+    }
+
+    impl Drop for FramePrefixHookGuard {
+        fn drop(&mut self) {
+            if let Ok(mut map) = prefix_hooks().lock() {
+                map.remove(&self.fd);
+            }
+        }
+    }
+
+    pub(crate) fn install_frame_prefix_hook(
+        fd: RawFd,
+    ) -> (FramePrefixHookGuard, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let prev = prefix_hooks()
+            .lock()
+            .expect("prefix_hooks lock poisoned")
+            .insert(fd, tx);
+        assert!(prev.is_none(), "duplicate frame prefix hook for fd {fd}");
+        (FramePrefixHookGuard { fd }, rx)
+    }
+
+    pub(super) fn notify_frame_prefix_read(fd: RawFd) {
+        if let Ok(map) = prefix_hooks().lock()
+            && let Some(tx) = map.get(&fd)
+        {
+            let _ = tx.send(());
+        }
+    }
 }

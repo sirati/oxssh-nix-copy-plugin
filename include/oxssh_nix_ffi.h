@@ -120,6 +120,9 @@ OxsshFfiStatus oxssh_ffi_client_handshake(
     size_t err_cap);
 
 int oxssh_ffi_client_pipe_write_fd(const OxsshClientBridge *bridge);
+/* Returns the underlying rich transport fd only while the bridge is acquired
+ * (via `oxssh_ffi_client_acquire`) and healthy; returns -1 while unacquired,
+ * closed, or unhealthy so callers cannot race with the background bridge thread. */
 int oxssh_ffi_client_rich_fd(const OxsshClientBridge *bridge);
 bool oxssh_ffi_client_is_healthy(const OxsshClientBridge *bridge);
 void oxssh_ffi_client_accept_info(const OxsshClientBridge *bridge, OxsshAcceptInfo *out_info);
