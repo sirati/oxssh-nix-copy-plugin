@@ -10,6 +10,7 @@
 #include "nix/store/worker-protocol-impl.hh"
 #include "nix/store/worker-protocol.hh"
 #include "nix/util/archive.hh"
+#include "nix/util/compression.hh"
 #include "nix/util/finally.hh"
 #include "nix/util/logging.hh"
 #include "nix/util/pool.hh"
@@ -24,6 +25,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -38,11 +40,15 @@ using namespace nix;
 
 namespace {
 
-constexpr size_t kChunkBytes = 128 * 1024;
+constexpr size_t kChunkBytes = 240 * 1024;
+constexpr size_t kZstdChunkBytes = 240 * 1024;
+constexpr size_t kZstdWindowTargetBytes = 16 * kZstdChunkBytes;
+constexpr size_t kZstdMaxQueuedBytes = 8 * 1024 * 1024;
+constexpr int kZstdCompressionLevel = 3;
 constexpr size_t kMaxQueuedChunks = 32;
-constexpr size_t kOpenWindow = 16;
-constexpr uint64_t kInitialPullCredit = 4ULL * 1024 * 1024;
-constexpr uint64_t kCreditFlushThreshold = 256 * 1024;
+constexpr size_t kOpenWindow = 256;
+constexpr uint64_t kInitialPullCredit = 8ULL * 1024 * 1024;
+constexpr uint64_t kCreditFlushThreshold = 1024 * 1024;
 
 Logger::Fields readLoggerFields(Source & from)
 {
@@ -445,8 +451,10 @@ public:
                 if (ox && ox->hasRich()) {
                     OxsshAcceptInfo info{};
                     oxssh_ffi_client_accept_info(ox->richBridge(), &info);
-                    if (info.has_objects)
+                    if (info.has_objects) {
                         localVersion.features.insert(std::string{kFeatureBulkSideband});
+                        localVersion.features.insert(std::string{kFeatureBulkZstdBatch});
+                    }
                 }
 
                 conn.protoVersion = WorkerProto::BasicClientConnection::handshake(conn.to, tee, localVersion);
@@ -677,6 +685,316 @@ public:
 
         auto * bridge = ox->richBridge();
         const size_t nrTotal = pathsToCopy.size();
+
+        if (conn->protoVersion.features.contains(kFeatureBulkZstdBatch)) {
+            BridgeLease lease(bridge, conn->to);
+            auto * chan = lease.chan;
+            std::array<char, 512> err{};
+
+            StringSink hdr;
+            hdr << kOpAddMultipleNarZstd << repair << !checkSigs << uint64_t{nrTotal};
+            sendStreamBuf(chan, hdr.s);
+
+            if (nrTotal > 0) {
+                uint64_t objId = oxssh_ffi_client_next_object_id(bridge);
+                OxsshAcceptInfo acceptInfo{};
+                oxssh_ffi_client_accept_info(bridge, &acceptInfo);
+                uint64_t ramCap = std::min(acceptInfo.max_tx_ram, acceptInfo.max_rx_ram);
+                size_t windowTarget = kZstdWindowTargetBytes;
+                if (ramCap > 0) {
+                    size_t halfRam =
+                        static_cast<size_t>(std::min<uint64_t>(ramCap / 2, kZstdWindowTargetBytes));
+                    windowTarget = std::max<size_t>(kZstdChunkBytes, halfRam);
+                }
+
+                checkFfi(
+                    oxssh_ffi_chan_send_batch_hint(
+                        chan, 1, bytesExpected, &nixInterruptCb, nullptr, err.data(), err.size()),
+                    err.data(),
+                    "sending zstd batch BatchHint");
+                checkFfi(
+                    oxssh_ffi_chan_send_obj_open(
+                        chan,
+                        objId,
+                        false,
+                        0,
+                        OXSSH_DELIVERY_SEQ,
+                        OXSSH_CODEC_RAW,
+                        0,
+                        0,
+                        nullptr,
+                        0,
+                        false,
+                        &nixInterruptCb,
+                        nullptr,
+                        err.data(),
+                        err.size()),
+                    err.data(),
+                    "opening zstd batch object");
+
+                struct ProducerStop
+                {
+                };
+
+                struct CompressedQueue
+                {
+                    std::mutex mtx;
+                    std::condition_variable cvNotEmpty;
+                    std::condition_variable cvNotFull;
+                    std::deque<std::string> chunks;
+                    size_t queuedBytes = 0;
+                    bool producerDone = false;
+                    bool stop = false;
+                    std::exception_ptr ex;
+                };
+
+                CompressedQueue q;
+                std::atomic<bool> stopRequested{false};
+                std::atomic<size_t> pathsFed{0};
+                std::thread producer;
+
+                Finally joinProducer([&]() {
+                    stopRequested.store(true, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lk(q.mtx);
+                        q.stop = true;
+                    }
+                    q.cvNotFull.notify_all();
+                    if (producer.joinable())
+                        producer.join();
+                });
+
+                producer = std::thread([&]() {
+                    try {
+                        std::string pending;
+                        pending.reserve(kZstdChunkBytes);
+                        std::string readBuf(128 * 1024, '\0');
+
+                        auto pushChunk = [&](std::string && chunk) {
+                            if (chunk.empty())
+                                return;
+                            std::unique_lock<std::mutex> lk(q.mtx);
+                            q.cvNotFull.wait(lk, [&]() {
+                                return q.stop || q.queuedBytes < kZstdMaxQueuedBytes;
+                            });
+                            if (q.stop)
+                                throw ProducerStop{};
+                            q.queuedBytes += chunk.size();
+                            q.chunks.push_back(std::move(chunk));
+                            lk.unlock();
+                            q.cvNotEmpty.notify_one();
+                        };
+
+                        LambdaSink chunkSink([&](std::string_view data) {
+                            while (!data.empty()) {
+                                if (stopRequested.load(std::memory_order_acquire))
+                                    throw ProducerStop{};
+                                size_t take = std::min(data.size(), kZstdChunkBytes - pending.size());
+                                pending.append(data.substr(0, take));
+                                data.remove_prefix(take);
+                                if (pending.size() >= kZstdChunkBytes) {
+                                    pushChunk(std::move(pending));
+                                    pending.clear();
+                                    pending.reserve(kZstdChunkBytes);
+                                }
+                            }
+                        });
+
+                        auto compressor = makeCompressionSink(
+                            CompressionAlgo::zstd,
+                            chunkSink,
+                            /*parallel=*/false,
+                            kZstdCompressionLevel);
+
+                        for (size_t i = 0; i < nrTotal; ++i) {
+                            if (isInterrupted())
+                                throw Interrupted("interrupted by the user");
+                            if (stopRequested.load(std::memory_order_acquire))
+                                throw ProducerStop{};
+
+                            const auto & pathInfo = pathsToCopy[i].first;
+                            WorkerProto::Serialise<ValidPathInfo>::write(
+                                *this,
+                                WorkerProto::WriteConn{
+                                    .to = *compressor,
+                                    .version = {.number = {.major = 1, .minor = 16}},
+                                },
+                                pathInfo);
+
+                            auto src = std::move(pathsToCopy[i].second);
+                            uint64_t expectedSize = pathInfo.narSize;
+                            uint64_t offset = 0;
+
+                            while (true) {
+                                if (isInterrupted())
+                                    throw Interrupted("interrupted by the user");
+                                if (stopRequested.load(std::memory_order_acquire))
+                                    throw ProducerStop{};
+
+                                size_t n = 0;
+                                try {
+                                    n = src->read(readBuf.data(), readBuf.size());
+                                } catch (EndOfFile &) {
+                                    break;
+                                }
+                                if (n == 0)
+                                    break;
+
+                                (*compressor)({readBuf.data(), n});
+                                offset += n;
+                            }
+
+                            src.reset();
+
+                            if (offset != expectedSize)
+                                throw Error(
+                                    "NAR size mismatch for '%s': expected %d bytes, read %d",
+                                    printStorePath(pathInfo.path),
+                                    expectedSize,
+                                    offset);
+
+                            pathsFed.store(i + 1, std::memory_order_release);
+                        }
+
+                        compressor->finish();
+                        if (!pending.empty()) {
+                            pushChunk(std::move(pending));
+                            pending.clear();
+                        }
+
+                        {
+                            std::lock_guard<std::mutex> lk(q.mtx);
+                            q.producerDone = true;
+                        }
+                        q.cvNotEmpty.notify_one();
+                    } catch (const ProducerStop &) {
+                        std::lock_guard<std::mutex> lk(q.mtx);
+                        q.producerDone = true;
+                        q.cvNotEmpty.notify_one();
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(q.mtx);
+                        if (!q.ex)
+                            q.ex = std::current_exception();
+                        q.producerDone = true;
+                        q.cvNotEmpty.notify_one();
+                    }
+                });
+
+                uint64_t sentOffset = 0;
+                size_t lastReportedPaths = 0;
+
+                auto abortOnError = [&](const char * msg) noexcept {
+                    if (oxssh_ffi_chan_is_good(chan)) {
+                        std::array<char, 256> abortErr{};
+                        size_t msgLen = msg ? std::min<size_t>(std::strlen(msg), 1024) : 0;
+                        (void) oxssh_ffi_chan_send_obj_abort(
+                            chan,
+                            objId,
+                            msg ? msg : "",
+                            msgLen,
+                            &nixInterruptCb,
+                            nullptr,
+                            abortErr.data(),
+                            abortErr.size());
+                    }
+                };
+
+                try {
+                    while (true) {
+                        checkInterrupt();
+                        drainChannelControls(chan);
+                        processStderrWithSideband(conn, INVALID_DESCRIPTOR, {}, false);
+
+                        std::deque<std::string> burst;
+                        bool doneNow = false;
+                        {
+                            std::unique_lock<std::mutex> lk(q.mtx);
+                            if (q.ex)
+                                std::rethrow_exception(q.ex);
+
+                            auto readyToSend = [&]() {
+                                return q.ex != nullptr || q.producerDone || q.queuedBytes >= windowTarget;
+                            };
+
+                            if (!readyToSend()) {
+                                q.cvNotEmpty.wait_for(lk, std::chrono::milliseconds(10), readyToSend);
+                                if (q.ex)
+                                    std::rethrow_exception(q.ex);
+                                if (!readyToSend())
+                                    continue;
+                            }
+
+                            size_t takenBytes = 0;
+                            while (!q.chunks.empty() && (q.producerDone || takenBytes < windowTarget)) {
+                                takenBytes += q.chunks.front().size();
+                                q.queuedBytes -= q.chunks.front().size();
+                                burst.push_back(std::move(q.chunks.front()));
+                                q.chunks.pop_front();
+                            }
+                            doneNow = q.producerDone && q.chunks.empty();
+                        }
+                        q.cvNotFull.notify_one();
+
+                        for (auto & chunk : burst) {
+                            waitForCreditWithStderr(chan, chunk.size(), conn);
+                            oxssh_ffi_chan_consume_credit(chan, chunk.size());
+                            checkFfi(
+                                oxssh_ffi_chan_send_obj_data(
+                                    chan,
+                                    objId,
+                                    sentOffset,
+                                    reinterpret_cast<const uint8_t *>(chunk.data()),
+                                    chunk.size(),
+                                    &nixInterruptCb,
+                                    nullptr,
+                                    err.data(),
+                                    err.size()),
+                                err.data(),
+                                "sending zstd batch ObjData");
+                            sentOffset += chunk.size();
+                            if (oxssh_ffi_chan_has_readable(chan))
+                                drainChannelControls(chan);
+                            processStderrWithSideband(conn, INVALID_DESCRIPTOR, {}, false);
+                        }
+
+                        size_t fed = pathsFed.load(std::memory_order_acquire);
+                        if (fed != lastReportedPaths) {
+                            lastReportedPaths = fed;
+                            act.progress(fed, nrTotal, fed < nrTotal ? size_t(1) : size_t(0), size_t(0));
+                        }
+
+                        if (doneNow)
+                            break;
+                    }
+
+                    if (producer.joinable())
+                        producer.join();
+                    if (q.ex)
+                        std::rethrow_exception(q.ex);
+
+                    if (lastReportedPaths < nrTotal)
+                        act.progress(nrTotal, nrTotal, size_t(0), size_t(0));
+
+                    checkFfi(
+                        oxssh_ffi_chan_send_obj_end(
+                            chan, objId, false, nullptr, &nixInterruptCb, nullptr, err.data(), err.size()),
+                        err.data(),
+                        "sending zstd batch ObjEnd");
+                } catch (const std::exception & e) {
+                    abortOnError(e.what());
+                    throw;
+                } catch (...) {
+                    abortOnError("zstd batch upload aborted");
+                    throw;
+                }
+            }
+
+            processStderrWithSideband(
+                conn, oxssh_ffi_chan_fd(chan), [&]() { drainChannelControls(chan); }, true);
+            lease.releaseNow();
+            return;
+        }
+
         const bool useSidebandMode2 =
             nrTotal <= OXSSH_MAX_BATCH_OBJECTS && conn->protoVersion.features.contains(kFeatureBulkSideband);
 
@@ -866,7 +1184,8 @@ public:
 
             size_t nextToOpen = 0;
             size_t objectsCompleted = 0;
-            uint64_t remainingBytes = bytesExpected;
+            std::vector<uint64_t> pendingEnds;
+            pendingEnds.reserve(kOpenWindow);
 
             auto openNextObject = [&]() {
                 size_t i = nextToOpen++;
@@ -930,6 +1249,25 @@ public:
                 cvWork.notify_one();
             };
 
+            auto flushPendingEnds = [&]() {
+                if (pendingEnds.empty())
+                    return;
+                for (uint64_t endedId : pendingEnds) {
+                    checkFfi(
+                        oxssh_ffi_chan_send_obj_end(
+                            chan, endedId, false, nullptr, &nixInterruptCb, nullptr, err.data(), err.size()),
+                        err.data(),
+                        "sending batch ObjEnd");
+                }
+                objectsCompleted += pendingEnds.size();
+                pendingEnds.clear();
+                act.progress(
+                    objectsCompleted,
+                    nrTotal,
+                    std::min(numWorkers, nrTotal - objectsCompleted),
+                    size_t(0));
+            };
+
             while (nextToOpen < nrTotal && (nextToOpen - objectsCompleted) < kOpenWindow)
                 openNextObject();
 
@@ -938,8 +1276,13 @@ public:
                 drainChannelControls(chan);
                 processStderrWithSideband(conn, INVALID_DESCRIPTOR, {}, false);
 
-                while (nextToOpen < nrTotal && (nextToOpen - objectsCompleted) < kOpenWindow)
-                    openNextObject();
+                if (nextToOpen == objectsCompleted + pendingEnds.size()) {
+                    flushPendingEnds();
+                    if (objectsCompleted >= nrTotal)
+                        break;
+                    while (nextToOpen < nrTotal && (nextToOpen - objectsCompleted) < kOpenWindow)
+                        openNextObject();
+                }
 
                 ChunkItem item;
                 bool haveItem = false;
@@ -967,30 +1310,7 @@ public:
                 cvSpace.notify_one();
 
                 if (item.isEof) {
-                    checkFfi(
-                        oxssh_ffi_chan_send_obj_end(
-                            chan, item.objId, false, nullptr, &nixInterruptCb, nullptr, err.data(), err.size()),
-                        err.data(),
-                        "sending batch ObjEnd");
-                    objectsCompleted++;
-                    act.progress(
-                        objectsCompleted,
-                        nrTotal,
-                        std::min(numWorkers, nrTotal - objectsCompleted),
-                        size_t(0));
-                    if (objectsCompleted < nrTotal) {
-                        checkFfi(
-                            oxssh_ffi_chan_send_batch_hint(
-                                chan,
-                                nrTotal - objectsCompleted,
-                                remainingBytes,
-                                &nixInterruptCb,
-                                nullptr,
-                                err.data(),
-                                err.size()),
-                            err.data(),
-                            "updating BatchHint");
-                    }
+                    pendingEnds.push_back(item.objId);
                 } else {
                     waitForCreditWithStderr(chan, item.data.size(), conn);
                     oxssh_ffi_chan_consume_credit(chan, item.data.size());
@@ -1007,8 +1327,6 @@ public:
                             err.size()),
                         err.data(),
                         "sending batch ObjData");
-                    remainingBytes =
-                        item.data.size() >= remainingBytes ? 0 : (remainingBytes - item.data.size());
                 }
             }
         }
@@ -1028,6 +1346,143 @@ public:
     {
         auto conn(getConnection());
         auto * ox = dynamic_cast<Connection *>(&*conn);
+
+        if (ox && ox->hasRich() && conn->protoVersion.features.contains(kFeatureBulkZstdBatch)) {
+            auto * bridge = ox->richBridge();
+            uint64_t objId = oxssh_ffi_client_next_object_id(bridge);
+
+            BridgeLease lease(bridge, conn->to);
+            auto * chan = lease.chan;
+            std::array<char, 512> err{};
+
+            StringSink hdr;
+            hdr << kOpGetNarZstd << objId;
+            WorkerProto::WriteConn wconn{.to = hdr, .version = conn->protoVersion};
+            WorkerProto::write(*this, wconn, path);
+            sendStreamBuf(chan, hdr.s);
+
+            checkFfi(
+                oxssh_ffi_chan_send_credit(
+                    chan, kInitialPullCredit, &nixInterruptCb, nullptr, err.data(), err.size()),
+                err.data(),
+                "sending initial zstd pull Credit");
+
+            auto decompressor = makeDecompressionSink(CompressionAlgo::zstd, sink);
+
+            bool stderrDone = false;
+            bool gotComplete = false;
+            uint64_t receivedBytes = 0;
+            uint64_t creditBatch = 0;
+
+            while (!gotComplete) {
+                checkInterrupt();
+                if (!stderrDone && conn->from.hasData()) {
+                    processStderrWithSideband(conn, INVALID_DESCRIPTOR, {}, false, &stderrDone);
+                }
+
+                if (oxssh_ffi_chan_has_readable(chan)) {
+                    EventGuard ev;
+                    auto st = oxssh_ffi_chan_recv_event(
+                        chan, true, &ev.raw, &nixInterruptCb, nullptr, err.data(), err.size());
+                    if (st == OXSSH_FFI_WOULD_BLOCK)
+                        continue;
+                    checkFfi(st, err.data(), "receiving GetNarZstd event");
+
+                    if (ev.raw.kind == OXSSH_EVENT_OBJ_INCOMING) {
+                        if (ev.raw.obj_id != objId || ev.raw.delivery_mode != OXSSH_DELIVERY_SEQ)
+                            throw Error(
+                                "unexpected OxAppTransport ObjIncoming for object %d (expected %d)",
+                                ev.raw.obj_id,
+                                objId);
+                    } else if (ev.raw.kind == OXSSH_EVENT_OBJ_DATA) {
+                        if (ev.raw.obj_id != objId)
+                            throw Error(
+                                "unexpected OxAppTransport ObjData for object %d (expected %d)",
+                                ev.raw.obj_id,
+                                objId);
+                        if (ev.raw.offset != receivedBytes)
+                            throw Error(
+                                "out-of-order DeliverSeq ObjData for object %d: got offset %d, expected %d",
+                                objId,
+                                ev.raw.offset,
+                                receivedBytes);
+                        auto view = ev.dataView();
+                        if (!view.empty())
+                            (*decompressor)(view);
+                        receivedBytes += view.size();
+                        creditBatch += view.size();
+                        if (creditBatch >= kCreditFlushThreshold) {
+                            checkFfi(
+                                oxssh_ffi_chan_send_credit(
+                                    chan, creditBatch, &nixInterruptCb, nullptr, err.data(), err.size()),
+                                err.data(),
+                                "sending zstd pull Credit");
+                            creditBatch = 0;
+                        }
+                    } else if (ev.raw.kind == OXSSH_EVENT_OBJ_COMPLETE) {
+                        if (ev.raw.obj_id != objId)
+                            throw Error(
+                                "unexpected OxAppTransport ObjComplete for object %d (expected %d)",
+                                ev.raw.obj_id,
+                                objId);
+                        if (ev.raw.total_len != receivedBytes)
+                            throw Error(
+                                "OxAppTransport ObjComplete length mismatch for object %d: expected %d, got %d",
+                                objId,
+                                ev.raw.total_len,
+                                receivedBytes);
+                        try {
+                            decompressor->finish();
+                        } catch (const std::exception & e) {
+                            size_t msgLen = std::min<size_t>(std::strlen(e.what()), 1024);
+                            (void) oxssh_ffi_chan_send_commit(
+                                chan,
+                                objId,
+                                false,
+                                e.what(),
+                                msgLen,
+                                &nixInterruptCb,
+                                nullptr,
+                                err.data(),
+                                err.size());
+                            throw;
+                        }
+                        // Do NOT send trailing Credit after ObjComplete: the server already
+                        // yielded the sidecar lane back to the client on ObjComplete.
+                        checkFfi(
+                            oxssh_ffi_chan_send_commit(
+                                chan, objId, true, "", 0, &nixInterruptCb, nullptr, err.data(), err.size()),
+                            err.data(),
+                            "sending zstd pull Commit");
+                        gotComplete = true;
+                    } else if (ev.raw.kind == OXSSH_EVENT_OBJ_ABORT) {
+                        throw Error(
+                            "remote aborted zstd NAR object %d: %s", ev.raw.obj_id, ev.dataView());
+                    } else if (ev.raw.kind == OXSSH_EVENT_DECLINE) {
+                        throw Error("OxSSH rich transport declined during GetNarZstd: %s", ev.dataView());
+                    }
+                    continue;
+                }
+
+                struct pollfd pfds[2]{};
+                pfds[0].fd = oxssh_ffi_chan_fd(chan);
+                pfds[0].events = POLLIN;
+                nfds_t nfds = 1;
+                if (!stderrDone) {
+                    pfds[1].fd = conn->from.fd;
+                    pfds[1].events = POLLIN;
+                    nfds = 2;
+                }
+                int rc = ::poll(pfds, nfds, 50);
+                if (rc < 0 && errno != EINTR)
+                    throw SysError("polling OxSSH rich transport during GetNarZstd");
+            }
+
+            if (!stderrDone)
+                processStderrWithSideband(conn, INVALID_DESCRIPTOR, {}, true, &stderrDone);
+            lease.releaseNow();
+            return;
+        }
 
         if (ox && ox->hasRich() && conn->protoVersion.features.contains(kFeatureBulkSideband)) {
             auto * bridge = ox->richBridge();

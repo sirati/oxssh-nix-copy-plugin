@@ -257,6 +257,7 @@ run_nix "mode2_push" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
   --to "oxssh://ox-loop?rich-transport=true&remote-store=$dir/mode2_dst" "${paths[@]}"
 grep -q "OxSSH rich transport accepted" "$dir/mode2_push.log"
 grep -q "negotiated feature 'bulk-sideband-v1'" "$dir/mode2_push.log"
+grep -q "negotiated feature 'bulk-zstd-batch-v1'" "$dir/mode2_push.log"
 verify_store "$dir/mode2_dst"
 echo "[PASS] Mode 2 auto-dispatch push"
 
@@ -265,8 +266,23 @@ run_nix "mode2_pull" "$dir/bin-ox" copy --no-check-sigs \
   --to "$dir/mode2_pull" "${paths[@]}"
 grep -q "OxSSH rich transport accepted" "$dir/mode2_pull.log"
 grep -q "negotiated feature 'bulk-sideband-v1'" "$dir/mode2_pull.log"
+grep -q "negotiated feature 'bulk-zstd-batch-v1'" "$dir/mode2_pull.log"
 verify_store "$dir/mode2_pull"
 echo "[PASS] Mode 2 auto-dispatch pull"
+
+# Multi-file compressible batch push & pull (exercises zstd batch coalescing)
+batch_paths=()
+for idx in $(seq 1 40); do
+  printf 'batch-file-%02d: %064d\n' "$idx" {1..400} > "$dir/batch_$idx.txt"
+  batch_paths+=("$("$nixbin/nix" --store "$dir/source" store add "$dir/batch_$idx.txt")")
+done
+run_nix "mode2_batch_push" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
+  --to "oxssh://ox-loop?rich-transport=true&remote-store=$dir/mode2_batch_dst" "${batch_paths[@]}"
+grep -q "negotiated feature 'bulk-zstd-batch-v1'" "$dir/mode2_batch_push.log"
+for bp in "${batch_paths[@]}"; do
+  cmp "$dir/source$bp" "$dir/mode2_batch_dst$bp"
+done
+echo "[PASS] Mode 2 zstd batch 40-file push"
 
 run_nix "mode2_single_add" "$dir/bin-ox" store add \
   --store "oxssh://ox-loop?rich-transport=true&remote-store=$dir/mode2_single" \

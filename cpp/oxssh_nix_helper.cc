@@ -18,6 +18,7 @@
 #include "nix/store/worker-protocol-impl.hh"
 #include "nix/store/worker-protocol.hh"
 #include "nix/util/archive.hh"
+#include "nix/util/compression.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/finally.hh"
 #include "nix/util/logging.hh"
@@ -26,12 +27,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <variant>
 #include <vector>
@@ -44,9 +50,12 @@ using namespace nix;
 
 namespace {
 
-constexpr size_t kChunkBytes = 128 * 1024;
+constexpr size_t kChunkBytes = 240 * 1024;
+constexpr size_t kZstdWindowTargetBytes = 16 * kChunkBytes;
+constexpr size_t kMaxQueuedCompressedBytes = 32 * 1024 * 1024;
+constexpr int kZstdCompressionLevel = 3;
 constexpr uint64_t kCreditFlushThreshold = 256 * 1024;
-constexpr uint64_t kInitialStageCredit = 4ULL * 1024 * 1024;
+constexpr uint64_t kInitialStageCredit = 8ULL * 1024 * 1024;
 
 Sink & writeLoggerFields(Sink & sink, const Logger::Fields & fields)
 {
@@ -528,6 +537,447 @@ void handleGetNarObjects(
     tunnelLogger->stopWork();
 }
 
+void handleAddMultipleNarZstd(
+    TunnelLogger * tunnelLogger,
+    ref<Store> store,
+    TrustedFlag trusted,
+    WorkerProto::BasicServerConnection & conn,
+    OxsshChannel * rich)
+{
+    if (!conn.protoVersion.features.contains(kFeatureBulkZstdBatch) || !rich
+        || !oxssh_ffi_chan_is_good(rich))
+        throw Error("bulk-zstd-batch-v1 feature is not active on this connection");
+
+    bool repair, dontCheckSigs;
+    conn.from >> repair >> dontCheckSigs;
+    if (repair && !trusted)
+        throw Error("you are not privileged to repair store paths");
+    if (!trusted && dontCheckSigs)
+        dontCheckSigs = false;
+
+    auto count = readNum<uint64_t>(conn.from);
+
+    tunnelLogger->startWork();
+
+    if (count == 0) {
+        tunnelLogger->stopWork();
+        return;
+    }
+
+    std::array<char, 512> err{};
+    checkFfi(
+        oxssh_ffi_chan_send_credit(
+            rich, kInitialStageCredit, &nixInterruptCb, nullptr, err.data(), err.size()),
+        err.data(),
+        "sending initial zstd staging Credit");
+
+    struct RxStopCtx
+    {
+        std::atomic<bool> stop{false};
+    };
+
+    auto rxInterruptCb = [](void * raw) noexcept -> bool {
+        auto * ctx = static_cast<RxStopCtx *>(raw);
+        return nix::isInterrupted() || ctx->stop.load(std::memory_order_acquire);
+    };
+
+    struct CompressedQueue
+    {
+        std::mutex mtx;
+        std::condition_variable cvNotEmpty;
+        std::condition_variable cvNotFull;
+        std::deque<std::string> chunks;
+        size_t queuedBytes = 0;
+        bool rxDone = false;
+        bool consumerAbort = false;
+        bool haveObjId = false;
+        uint64_t objId = 0;
+        std::exception_ptr rxException;
+    };
+
+    CompressedQueue q;
+    RxStopCtx rxStop;
+    std::thread rxThread;
+
+    auto stopAndJoinRx = [&]() {
+        rxStop.stop.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(q.mtx);
+            q.consumerAbort = true;
+        }
+        q.cvNotFull.notify_all();
+        if (rxThread.joinable())
+            rxThread.join();
+    };
+
+    Finally joinRx([&]() { stopAndJoinRx(); });
+
+    rxThread = std::thread([&]() {
+        std::array<char, 512> rxErr{};
+        try {
+            bool gotIncoming = false;
+            bool hasTotalLen = false;
+            uint64_t expectedTotalLen = 0;
+            uint64_t objId = 0;
+            uint64_t bytesReceived = 0;
+            uint64_t pendingCredit = 0;
+
+            auto flushPendingCredit = [&]() {
+                if (pendingCredit > 0) {
+                    checkFfi(
+                        oxssh_ffi_chan_send_credit(
+                            rich, pendingCredit, rxInterruptCb, &rxStop, rxErr.data(), rxErr.size()),
+                        rxErr.data(),
+                        "sending zstd staging Credit");
+                    pendingCredit = 0;
+                }
+            };
+
+            while (true) {
+                if (rxInterruptCb(&rxStop)) {
+                    if (rxStop.stop.load(std::memory_order_acquire))
+                        return;
+                    throw Interrupted("interrupted by the user");
+                }
+
+                EventGuard ev;
+                auto st = oxssh_ffi_chan_recv_event(
+                    rich, true, &ev.raw, rxInterruptCb, &rxStop, rxErr.data(), rxErr.size());
+                if (st == OXSSH_FFI_INTERRUPTED && rxStop.stop.load(std::memory_order_acquire))
+                    return;
+                checkFfi(st, rxErr.data(), "receiving bulk zstd NAR event");
+
+                if (ev.raw.kind == OXSSH_EVENT_OBJ_INCOMING) {
+                    if (gotIncoming || ev.raw.delivery_mode != OXSSH_DELIVERY_SEQ)
+                        throw Error("invalid bulk zstd batch announcement for object %d", ev.raw.obj_id);
+                    gotIncoming = true;
+                    objId = ev.raw.obj_id;
+                    hasTotalLen = ev.raw.has_total_len;
+                    expectedTotalLen = ev.raw.total_len;
+                    {
+                        std::lock_guard<std::mutex> lk(q.mtx);
+                        q.haveObjId = true;
+                        q.objId = objId;
+                    }
+                } else if (ev.raw.kind == OXSSH_EVENT_OBJ_DATA) {
+                    if (!gotIncoming || ev.raw.obj_id != objId)
+                        throw Error("unexpected OxAppTransport ObjData for object %d", ev.raw.obj_id);
+                    auto view = ev.dataView();
+                    if (ev.raw.offset != bytesReceived
+                        || (hasTotalLen && view.size() > expectedTotalLen - bytesReceived))
+                        throw Error(
+                            "bulk zstd batch ObjData out-of-order or oversized at offset %d (expected %d)",
+                            ev.raw.offset,
+                            bytesReceived);
+
+                    if (!view.empty()) {
+                        std::string chunk(view.data(), view.size());
+                        {
+                            std::unique_lock<std::mutex> lk(q.mtx);
+                            q.cvNotFull.wait(lk, [&]() {
+                                return q.consumerAbort || rxStop.stop.load(std::memory_order_acquire)
+                                       || q.queuedBytes < kMaxQueuedCompressedBytes;
+                            });
+                            if (q.consumerAbort || rxStop.stop.load(std::memory_order_acquire))
+                                return;
+                            q.queuedBytes += chunk.size();
+                            q.chunks.push_back(std::move(chunk));
+                        }
+                        q.cvNotEmpty.notify_one();
+                    }
+
+                    bytesReceived += view.size();
+                    pendingCredit += view.size();
+                    if (pendingCredit >= kCreditFlushThreshold)
+                        flushPendingCredit();
+                } else if (ev.raw.kind == OXSSH_EVENT_OBJ_COMPLETE) {
+                    if (!gotIncoming || ev.raw.obj_id != objId || ev.raw.total_len != bytesReceived
+                        || (hasTotalLen && expectedTotalLen != bytesReceived))
+                        throw Error(
+                            "bulk zstd batch object %d length mismatch: received %d, complete %d",
+                            ev.raw.obj_id,
+                            bytesReceived,
+                            ev.raw.total_len);
+                    flushPendingCredit();
+                    {
+                        std::lock_guard<std::mutex> lk(q.mtx);
+                        q.rxDone = true;
+                    }
+                    q.cvNotEmpty.notify_one();
+                    return;
+                } else if (ev.raw.kind == OXSSH_EVENT_OBJ_ABORT) {
+                    throw Error("client aborted bulk zstd batch object %d: %s", ev.raw.obj_id, ev.dataView());
+                } else if (ev.raw.kind == OXSSH_EVENT_DECLINE) {
+                    throw Error(
+                        "OxSSH rich transport terminated during AddMultipleNarZstd: %s", ev.dataView());
+                } else {
+                    throw Error(
+                        "unexpected OxAppTransport event kind %d during AddMultipleNarZstd",
+                        static_cast<int>(ev.raw.kind));
+                }
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(q.mtx);
+            if (!q.rxException)
+                q.rxException = std::current_exception();
+            q.cvNotEmpty.notify_all();
+        }
+    });
+
+    auto sendFailureCommitAndMarkBad = [&](const char * reason) noexcept {
+        stopAndJoinRx();
+        bool haveObj = false;
+        uint64_t objId = 0;
+        bool wasRxDone = false;
+        {
+            std::lock_guard<std::mutex> lk(q.mtx);
+            haveObj = q.haveObjId;
+            objId = q.objId;
+            wasRxDone = q.rxDone;
+        }
+        if (haveObj && oxssh_ffi_chan_is_good(rich)) {
+            std::array<char, 256> commitErr{};
+            size_t reasonLen = reason ? std::min<size_t>(std::strlen(reason), 1024) : 0;
+            (void) oxssh_ffi_chan_send_commit(
+                rich,
+                objId,
+                false,
+                reason ? reason : "",
+                reasonLen,
+                &nixInterruptCb,
+                nullptr,
+                commitErr.data(),
+                commitErr.size());
+        }
+        if (!wasRxDone)
+            oxssh_ffi_chan_mark_bad(rich);
+    };
+
+    try {
+        bool cleanZstdEof = false;
+        {
+            auto decompressedSource = sinkToSource([&](Sink & outSink) {
+                auto decompressor = makeDecompressionSink(CompressionAlgo::zstd, outSink);
+                while (true) {
+                    std::string chunk;
+                    {
+                        std::unique_lock<std::mutex> lk(q.mtx);
+                        q.cvNotEmpty.wait(lk, [&]() {
+                            return !q.chunks.empty() || q.rxDone || q.rxException != nullptr
+                                   || q.consumerAbort;
+                        });
+                        if (q.rxException) {
+                            std::rethrow_exception(q.rxException);
+                        } else if (!q.chunks.empty()) {
+                            chunk = std::move(q.chunks.front());
+                            q.chunks.pop_front();
+                            q.queuedBytes -= chunk.size();
+                        } else if (q.consumerAbort) {
+                            return;
+                        } else {
+                            break;
+                        }
+                    }
+                    q.cvNotFull.notify_one();
+                    (*decompressor)(chunk);
+                }
+                decompressor->finish();
+                cleanZstdEof = true;
+            });
+
+            for (uint64_t i = 0; i < count; ++i) {
+                checkInterrupt();
+                auto info = WorkerProto::Serialise<ValidPathInfo>::read(
+                    *store,
+                    WorkerProto::ReadConn{
+                        .from = *decompressedSource,
+                        .version = {.number = {.major = 1, .minor = 16}},
+                    });
+                info.ultimate = false;
+                EnsureRead wrapper{*decompressedSource, info.narSize};
+                store->addToStore(
+                    info, wrapper, RepairFlag{repair}, dontCheckSigs ? NoCheckSigs : CheckSigs);
+                wrapper.finish();
+            }
+
+            // Drain any trailing zstd frame trailer and verify clean end-of-stream.
+            char extra = 0;
+            bool gotEof = false;
+            try {
+                size_t n = decompressedSource->read(&extra, 1);
+                if (n == 0)
+                    gotEof = true;
+            } catch (EndOfFile &) {
+                gotEof = true;
+            }
+            if (!gotEof)
+                throw Error("unexpected trailing bytes in AddMultipleNarZstd stream");
+        }
+
+        if (rxThread.joinable())
+            rxThread.join();
+
+        if (q.rxException)
+            std::rethrow_exception(q.rxException);
+        if (!cleanZstdEof || !q.rxDone || !q.haveObjId)
+            throw Error("truncated AddMultipleNarZstd stream");
+
+        checkFfi(
+            oxssh_ffi_chan_send_commit(
+                rich, q.objId, true, "", 0, &nixInterruptCb, nullptr, err.data(), err.size()),
+            err.data(),
+            "sending zstd batch Commit");
+    } catch (const std::exception & e) {
+        sendFailureCommitAndMarkBad(e.what());
+        throw;
+    } catch (...) {
+        sendFailureCommitAndMarkBad("bulk zstd batch failed");
+        throw;
+    }
+
+    tunnelLogger->stopWork();
+}
+
+void handleGetNarZstd(
+    TunnelLogger * tunnelLogger,
+    ref<Store> store,
+    WorkerProto::BasicServerConnection & conn,
+    OxsshChannel * rich)
+{
+    if (!conn.protoVersion.features.contains(kFeatureBulkZstdBatch) || !rich
+        || !oxssh_ffi_chan_is_good(rich))
+        throw Error("bulk-zstd-batch-v1 feature is not active on this connection");
+
+    WorkerProto::ReadConn rconn(conn);
+    auto objId = readNum<uint64_t>(conn.from);
+    auto path = WorkerProto::Serialise<StorePath>::read(*store, rconn);
+
+    tunnelLogger->startWork();
+
+    std::array<char, 512> err{};
+    auto info = store->queryPathInfo(path);
+
+    checkFfi(
+        oxssh_ffi_chan_send_batch_hint(
+            rich, 1, info->narSize, &nixInterruptCb, nullptr, err.data(), err.size()),
+        err.data(),
+        "sending zstd pull BatchHint");
+    checkFfi(
+        oxssh_ffi_chan_send_obj_open(
+            rich,
+            objId,
+            false,
+            0,
+            OXSSH_DELIVERY_SEQ,
+            OXSSH_CODEC_RAW,
+            0,
+            0,
+            nullptr,
+            0,
+            false,
+            &nixInterruptCb,
+            nullptr,
+            err.data(),
+            err.size()),
+        err.data(),
+        "opening GetNarZstd object");
+
+    auto abortPull = [&](const char * reason) noexcept {
+        if (oxssh_ffi_chan_is_good(rich)) {
+            std::array<char, 256> abortErr{};
+            size_t reasonLen = reason ? std::min<size_t>(std::strlen(reason), 1024) : 0;
+            (void) oxssh_ffi_chan_send_obj_abort(
+                rich,
+                objId,
+                reason ? reason : "",
+                reasonLen,
+                &nixInterruptCb,
+                nullptr,
+                abortErr.data(),
+                abortErr.size());
+        }
+    };
+
+    try {
+        uint64_t sentOffset = 0;
+        std::string burstBuf;
+        burstBuf.reserve(kZstdWindowTargetBytes);
+
+        auto flushBurst = [&]() {
+            size_t pos = 0;
+            while (pos < burstBuf.size()) {
+                size_t chunkLen = std::min(kChunkBytes, burstBuf.size() - pos);
+                checkFfi(
+                    oxssh_ffi_chan_wait_for_credit(
+                        rich,
+                        chunkLen,
+                        INVALID_DESCRIPTOR,
+                        nullptr,
+                        nullptr,
+                        &nixInterruptCb,
+                        nullptr,
+                        err.data(),
+                        err.size()),
+                    err.data(),
+                    "waiting for zstd pull Credit");
+                oxssh_ffi_chan_consume_credit(rich, chunkLen);
+                checkFfi(
+                    oxssh_ffi_chan_send_obj_data(
+                        rich,
+                        objId,
+                        sentOffset,
+                        reinterpret_cast<const uint8_t *>(burstBuf.data() + pos),
+                        chunkLen,
+                        &nixInterruptCb,
+                        nullptr,
+                        err.data(),
+                        err.size()),
+                    err.data(),
+                    "sending zstd pull ObjData");
+                sentOffset += chunkLen;
+                pos += chunkLen;
+                checkFfi(
+                    oxssh_ffi_chan_drain_controls(rich, &nixInterruptCb, nullptr, err.data(), err.size()),
+                    err.data(),
+                    "draining zstd pull controls");
+            }
+            burstBuf.clear();
+        };
+
+        LambdaSink chunkSink([&](std::string_view data) {
+            while (!data.empty()) {
+                size_t space = kZstdWindowTargetBytes - burstBuf.size();
+                size_t take = std::min(data.size(), space);
+                burstBuf.append(data.substr(0, take));
+                data.remove_prefix(take);
+                if (burstBuf.size() >= kZstdWindowTargetBytes)
+                    flushBurst();
+            }
+        });
+
+        auto compressor = makeCompressionSink(
+            CompressionAlgo::zstd, chunkSink, /*parallel=*/false, kZstdCompressionLevel);
+
+        store->narFromPath(path, *compressor);
+        compressor->finish();
+        flushBurst();
+
+        checkFfi(
+            oxssh_ffi_chan_send_obj_end(
+                rich, objId, false, nullptr, &nixInterruptCb, nullptr, err.data(), err.size()),
+            err.data(),
+            "ending GetNarZstd object");
+    } catch (const std::exception & e) {
+        abortPull(e.what());
+        throw;
+    } catch (...) {
+        abortPull("zstd pull failed");
+        throw;
+    }
+
+    tunnelLogger->stopWork();
+}
+
 void performOp(
     TunnelLogger * tunnelLogger,
     ref<Store> store,
@@ -542,6 +992,14 @@ void performOp(
     }
     if (rawOp == kOpGetNarObjects) {
         handleGetNarObjects(tunnelLogger, store, conn, rich);
+        return;
+    }
+    if (rawOp == kOpAddMultipleNarZstd) {
+        handleAddMultipleNarZstd(tunnelLogger, store, trusted, conn, rich);
+        return;
+    }
+    if (rawOp == kOpGetNarZstd) {
+        handleGetNarZstd(tunnelLogger, store, conn, rich);
         return;
     }
 
@@ -1069,8 +1527,10 @@ void processRichDaemonConnection(
     });
 
     auto localVersion = WorkerProto::latest;
-    if (rich && oxssh_ffi_chan_is_good(rich))
+    if (rich && oxssh_ffi_chan_is_good(rich)) {
         localVersion.features.insert(std::string{kFeatureBulkSideband});
+        localVersion.features.insert(std::string{kFeatureBulkZstdBatch});
+    }
 
     WorkerProto::BasicServerConnection conn;
     conn.protoVersion = WorkerProto::BasicServerConnection::handshake(to, from, localVersion);

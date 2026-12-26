@@ -18,8 +18,11 @@
 namespace oxssh_nix {
 
 inline constexpr std::string_view kFeatureBulkSideband = "bulk-sideband-v1";
+inline constexpr std::string_view kFeatureBulkZstdBatch = "bulk-zstd-batch-v1";
 inline constexpr uint64_t kOpAddMultipleNarObjects = 0x4f580001ULL;
 inline constexpr uint64_t kOpGetNarObjects = 0x4f580002ULL;
+inline constexpr uint64_t kOpAddMultipleNarZstd = 0x4f580003ULL;
+inline constexpr uint64_t kOpGetNarZstd = 0x4f580004ULL;
 
 enum class RichMode : uint8_t {
     Auto = 0,
