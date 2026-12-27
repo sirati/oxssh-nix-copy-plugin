@@ -13,34 +13,21 @@ let
   sharedExt = pkgs.stdenv.hostPlatform.extensions.sharedLibrary;
   pluginSo = "${oxssh-nix-copy-plugin}/lib/nix/plugins/liboxssh-nix-store${sharedExt}";
 
-  rustLint = pkgs.rustPlatform.buildRustPackage {
-    pname = "oxssh-nix-ffi-lint";
-    version = "0.1.0";
-    src = lib.fileset.toSource {
-      root = ./..;
-      fileset = lib.fileset.unions [
-        ../rust
-        ../include
-      ];
-    };
-    sourceRoot = "source/rust";
-    cargoLock.lockFile = ../rust/Cargo.lock;
-    nativeBuildInputs = [
-      pkgs.clippy
-      pkgs.rustfmt
-    ];
-    buildPhase = ''
-      runHook preBuild
-      cargo fmt --all -- --check
-      cargo clippy --workspace --all-targets --offline -- -D warnings
-      runHook postBuild
-    '';
-    doCheck = false;
-    installPhase = ''
-      mkdir -p "$out"
-      touch "$out/ok"
-    '';
-  };
+  inherit (oxssh-nix-ffi) ws;
+  ffiCrate = ws.workspaceMembers.oxssh-nix-ffi.build;
+  rustLint =
+    pkgs.runCommand "oxssh-nix-ffi-lint"
+      {
+        nativeBuildInputs = [ pkgs.rustfmt ];
+        clippy = ws.clippy.allWorkspaceMembers;
+        # Also lint the #[cfg(test)] modules, as with --all-targets.
+        clippyTests = ws.clippy.workspaceMembers.oxssh-nix-ffi.build.override { buildTests = true; };
+      }
+      ''
+        rustfmt --edition ${ffiCrate.edition} --check ${ffiCrate.src}/src/lib.rs
+        mkdir -p "$out"
+        touch "$out/ok"
+      '';
 
   linkageCheck =
     pkgs.runCommand "oxssh-nix-copy-plugin-linkage-check"
@@ -93,6 +80,7 @@ let
         system = if pkgs.stdenv.hostPlatform.isLinux then system else "x86_64-linux";
         modules = [
           nixosModule
+          ./nixos-module.nix # Mixed flake and path imports must deduplicate.
           {
             fileSystems."/" = {
               device = "none";
@@ -113,6 +101,7 @@ let
         specialArgs = { inherit pkgs; };
         modules = [
           darwinModule
+          ./darwin-module.nix # Mixed flake and path imports must deduplicate.
           {
             options = {
               nix.package = lib.mkOption {
@@ -139,13 +128,16 @@ let
     in
     assert lib.assertMsg (builtins.length nixosPluginFiles == 1) "expected 1 NixOS plugin-files entry";
     assert lib.assertMsg nixosHasHelper "expected oxssh-nix-copy-plugin in NixOS systemPackages";
-    assert lib.assertMsg (builtins.length darwinPluginFiles == 1) "expected 1 Darwin plugin-files entry";
+    assert lib.assertMsg (
+      builtins.length darwinPluginFiles == 1
+    ) "expected 1 Darwin plugin-files entry";
     assert lib.assertMsg darwinHasHelper "expected oxssh-nix-copy-plugin in Darwin systemPackages";
     pkgs.runCommand "oxssh-nix-copy-plugin-module-eval" { } "touch $out";
 in
 {
   inherit oxssh-nix-ffi oxssh-nix-copy-plugin;
   rust-lint = rustLint;
+  rust-test = ws.test.check.oxssh-nix-ffi;
   linkage-check = linkageCheck;
   plugin-load-smoke = pluginLoadSmoke;
   module-eval = moduleEval;

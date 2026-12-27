@@ -1,0 +1,73 @@
+{
+  "version": 2,
+  "roots": [
+    "path+file:///workspace/rust/oxssh-nix-ffi#0.1.0"
+  ],
+  "workspaceMembers": {
+    "oxssh-nix-ffi": "path+file:///workspace/rust/oxssh-nix-ffi#0.1.0"
+  },
+  "cargoLockHash": "4fda28c23ad21d79cd97068b7ddb40bbf60f4506e1fe223e38a5e3ca5ad57d00",
+  "manifestHashes": {
+    "Cargo.toml": "5e6b3b7a3bebe74fc4d693e369c4ca30242c2685d547a1e72a034fec5691be1c",
+    "oxssh-nix-ffi/Cargo.toml": "8fbbd4bf73bf91600edddbcd19cdc1b554895968b782928bed3309e7e37c4073"
+  },
+  "crates": {
+    "path+file:///workspace/rust/oxssh-nix-ffi#0.1.0": {
+      "crateName": "oxssh-nix-ffi",
+      "version": "0.1.0",
+      "edition": "2024",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "oxssh-nix-ffi"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.192",
+          "externCrateName": "libc"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "staticlib",
+        "rlib"
+      ],
+      "links": null,
+      "description": "OxAppTransport v1 protocol engine and lock-free stream bridge for the OxSSH Nix Store plugin",
+      "license": "MIT OR Apache-2.0"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.192": {
+      "crateName": "libc",
+      "version": "0.2.192",
+      "edition": "2021",
+      "sha256": "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [
+        "default",
+        "std"
+      ],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "description": "Raw FFI bindings to platform libraries like libc.",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/rust-lang/libc"
+    }
+  }
+}

@@ -1,4 +1,4 @@
-{
+args@{
   config,
   lib,
   pkgs,
@@ -7,7 +7,9 @@
 let
   cfg = config.programs.oxssh-nix-copy-plugin;
   sharedExt = pkgs.stdenv.hostPlatform.extensions.sharedLibrary;
-  defaultFfi = pkgs.callPackage ./ffi.nix { };
+  defaultFfi = pkgs.callPackage ./ffi.nix {
+    unit2nixFlake = args.unit2nixFlake or null;
+  };
   defaultPackage = pkgs.callPackage ./plugin.nix {
     nixPackage = config.nix.package;
     oxssh-nix-ffi = defaultFfi;

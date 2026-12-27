@@ -87,6 +87,28 @@ All standard `ssh-ng://` parameters (`max-connections`, `max-connection-age`, `s
 nix --option plugin-files /path/to/liboxssh-nix-store.so copy --to oxssh://host /nix/store/...
 ```
 
+## Updating the Rust build plan
+
+After changing a Cargo manifest or lockfile, regenerate `rust/build-plan.json` on x86-64 Linux from the repository root and include it with the dependency changes. The command normalizes local package IDs to `/workspace/rust` and omits the local repository URL and checkout-specific cache fingerprint. Other supported systems generate their own plans during Nix evaluation.
+
+```bash
+nix develop -c env RUSTC_WRAPPER= python3 - <<'PY'
+import json
+import re
+import subprocess
+from pathlib import Path
+
+raw = subprocess.check_output([
+    "unit2nix", "--workspace", "--manifest-path", "rust/Cargo.toml", "--stdout", "--no-check",
+], text=True)
+plan = json.loads(re.sub(r'path\+file:///[^"]*/rust/', 'path+file:///workspace/rust/', raw))
+for crate in plan["crates"].values():
+    if crate["source"]["type"] == "local":
+        crate.pop("repository", None)
+Path("rust/build-plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+PY
+```
+
 ## Automated tests
 
 Run the full Nix check suite (Rust unit tests, `rustfmt`/`clippy`, dynamic linkage verification, plugin load smoke test, NixOS + nix-darwin module evaluation, and on Linux a 3-VM NixOS QEMU test covering Mode 2 push/pull/single-add/ControlMaster, Mode 1 `SPLICE`, remote `nix build`, `PermitRichTransport=no`, trusted vs untrusted users, and stock OpenSSH fallback):

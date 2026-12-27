@@ -3,9 +3,14 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    unit2nix = {
+      url = "github:brittonr/unit2nix/bf5ab90a9e596247e42c4ef32aefc94b80ff095e";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     oxssh = {
       url = "github:sirati/oxssh";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.unit2nix.follows = "unit2nix";
     };
   };
 
@@ -13,6 +18,7 @@
     {
       self,
       nixpkgs,
+      unit2nix,
       oxssh,
     }:
     let
@@ -23,13 +29,29 @@
       ];
       forSystems = nixpkgs.lib.genAttrs systems;
 
+      withUnit2nix =
+        module:
+        {
+          _file = module;
+          key = toString module;
+          imports = [
+            (
+              { config, lib, pkgs, ... }:
+              import module {
+                inherit config lib pkgs;
+                unit2nixFlake = unit2nix;
+              }
+            )
+          ];
+        };
+
       mkPluginForNix =
         {
           pkgs,
           nixPackage ? pkgs.nix,
         }:
         let
-          oxssh-nix-ffi = pkgs.callPackage ./nix/ffi.nix { };
+          oxssh-nix-ffi = pkgs.callPackage ./nix/ffi.nix { unit2nixFlake = unit2nix; };
         in
         pkgs.callPackage ./nix/plugin.nix {
           inherit nixPackage oxssh-nix-ffi;
@@ -38,11 +60,19 @@
     {
       lib = {
         inherit mkPluginForNix;
-        mkNixOSTest = import ./nix/vm-test.nix;
+        mkNixOSTest =
+          {
+            pkgs,
+            oxssh,
+            oxsshNixCopyPluginModule ? self.nixosModules.default,
+          }:
+          import ./nix/vm-test.nix {
+            inherit pkgs oxssh oxsshNixCopyPluginModule;
+          };
       };
 
       overlays.default = final: _prev: {
-        oxssh-nix-ffi = final.callPackage ./nix/ffi.nix { };
+        oxssh-nix-ffi = final.callPackage ./nix/ffi.nix { unit2nixFlake = unit2nix; };
         mkOxsshNixCopyPlugin =
           nixPackage:
           final.callPackage ./nix/plugin.nix {
@@ -56,37 +86,41 @@
         system:
         let
           pkgs = import nixpkgs { inherit system; };
-          oxssh-nix-ffi = pkgs.callPackage ./nix/ffi.nix { };
-          oxssh-nix-copy-plugin = pkgs.callPackage ./nix/plugin.nix {
-            nixPackage = pkgs.nix;
-            inherit oxssh-nix-ffi;
-          };
+          oxssh-nix-copy-plugin = mkPluginForNix { inherit pkgs; };
         in
         {
-          inherit oxssh-nix-ffi oxssh-nix-copy-plugin;
+          inherit oxssh-nix-copy-plugin;
+          inherit (oxssh-nix-copy-plugin) oxssh-nix-ffi;
           default = oxssh-nix-copy-plugin;
         }
       );
 
+      legacyPackages = forSystems (
+        system:
+        let
+          inherit (self.packages.${system}.oxssh-nix-ffi) ws;
+        in
+        {
+          inherit ws;
+          inherit (ws) workspaceMembers test clippy;
+        }
+      );
+
       nixosModules = {
-        oxssh-nix-copy-plugin = ./nix/nixos-module.nix;
-        default = ./nix/nixos-module.nix;
+        oxssh-nix-copy-plugin = withUnit2nix ./nix/nixos-module.nix;
+        default = self.nixosModules.oxssh-nix-copy-plugin;
       };
 
       darwinModules = {
-        oxssh-nix-copy-plugin = ./nix/darwin-module.nix;
-        default = ./nix/darwin-module.nix;
+        oxssh-nix-copy-plugin = withUnit2nix ./nix/darwin-module.nix;
+        default = self.darwinModules.oxssh-nix-copy-plugin;
       };
 
       checks = forSystems (
         system:
         let
           pkgs = import nixpkgs { inherit system; };
-          oxssh-nix-ffi = pkgs.callPackage ./nix/ffi.nix { };
-          oxssh-nix-copy-plugin = pkgs.callPackage ./nix/plugin.nix {
-            nixPackage = pkgs.nix;
-            inherit oxssh-nix-ffi;
-          };
+          inherit (self.packages.${system}) oxssh-nix-ffi oxssh-nix-copy-plugin;
         in
         import ./nix/checks.nix {
           inherit
@@ -147,6 +181,7 @@
               rustc
               clippy
               rustfmt
+              unit2nix.packages.${system}.default
               cmake
               pkg-config
               boost
