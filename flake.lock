@@ -26,11 +26,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798358182,
-        "narHash": "sha256-DlozIBFU18Mf3xchKCLE6Lx7m6szO9CGnzTdz4LeD94=",
+        "lastModified": 1798369319,
+        "narHash": "sha256-1YSw7hvY7gHaRlFBTijcPNDb9i/n7BT6Yz+Qgg+7cvc=",
         "owner": "sirati",
         "repo": "oxssh",
-        "rev": "a6843ba68f2cded1d8e82c29a2fdfbc4462d3cc9",
+        "rev": "b3b286a371c9a7d0199863d0893f7d11b1347004",
         "type": "github"
       },
       "original": {
