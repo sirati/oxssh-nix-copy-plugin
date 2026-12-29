@@ -262,7 +262,13 @@ public:
         this,
         "auto",
         "rich-transport",
-        "Whether to use OxSSH rich bulk transport (`auto`, `true`, or `false`; disabled when `OXSSH_RICH=0`)."};
+        "Whether to use OxSSH rich bulk transport (`auto`, `true`, or `false`; `OXSSH_RICH=0` disables `auto` and fails closed under `true`)."};
+
+    Setting<std::string> transport{
+        this,
+        "",
+        "transport",
+        "OxSSH transport mode (`auto`, `quic`, or `udpmux`). Defaults to `quic` when `rich-transport=true` so OxSSH never races plain TCP SSHv2 fallback."};
 
     Setting<std::string> sshProgram{
         this,
@@ -378,6 +384,7 @@ public:
               std::max(1, cfg->maxConnections.get()) > 1,
               cfg->compress.get(),
               parseRichMode(cfg->richTransport.get()),
+              parseOxTransportMode(cfg->transport.get()),
               cfg->sshProgram.get())
     {
         this->connections = make_ref<Pool<RemoteStore::Connection>>(
@@ -427,6 +434,11 @@ public:
     {
         auto conn = make_ref<Connection>();
         conn->sshConn = master.startDaemon(config->remoteProgram.get(), config->remoteStore.get());
+        if (master.requiresRich() && !conn->hasRich()) {
+            throw Error(
+                "rich-transport=true requested, but OxSSH rich transport bridge is not active; "
+                "refusing fallback to plain ssh-ng");
+        }
         if (conn->hasRich()) {
             conn->to = FdSink(oxssh_ffi_client_pipe_write_fd(conn->richBridge()));
         } else {
@@ -614,6 +626,11 @@ public:
         }
 
         // Plain ssh-ng fallback (without re-acquiring from the connection pool).
+        if (master.requiresRich()) {
+            throw Error(
+                "rich-transport=true requested, but OxSSH rich transport is not active "
+                "(or remote daemon protocol is too old); refusing fallback to plain ssh-ng");
+        }
         conn->to << WorkerProto::Op::AddToStoreNar;
         WorkerProto::write(*this, *conn, info.path);
         WorkerProto::write(*this, *conn, info.deriver);
@@ -660,6 +677,11 @@ public:
         act.setExpected(actCopyPath, bytesExpected);
 
         if (!ox || !ox->hasRich()) {
+            if (master.requiresRich()) {
+                throw Error(
+                    "rich-transport=true requested, but OxSSH rich transport is not active; "
+                    "refusing fallback to plain ssh-ng");
+            }
             auto source = sinkToSource([&](Sink & sink) {
                 size_t nrTotal = pathsToCopy.size();
                 sink << nrTotal;
@@ -1595,6 +1617,12 @@ public:
                 processStderrWithSideband(conn, INVALID_DESCRIPTOR, {}, true, &stderrDone);
             lease.releaseNow();
             return;
+        }
+
+        if (master.requiresRich() && (!ox || !ox->hasRich())) {
+            throw Error(
+                "rich-transport=true requested, but OxSSH rich transport is not active; "
+                "refusing fallback to plain ssh-ng");
         }
 
         conn->narFromPath(*this, &conn.daemonException, path, [&](Source &) { copyNAR(conn->from, sink); });

@@ -255,11 +255,29 @@ if [[ ":$remote_path_seen:" != *":$dir/bin-remote-helper:"* ]]; then
 fi
 run_nix "mode2_push" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
   --to "oxssh://ox-loop?rich-transport=true&remote-store=$dir/mode2_dst" "${paths[@]}"
+grep -q "transport=quic" "$dir/mode2_push.log"
 grep -q "OxSSH rich transport accepted" "$dir/mode2_push.log"
 grep -q "negotiated feature 'bulk-sideband-v1'" "$dir/mode2_push.log"
 grep -q "negotiated feature 'bulk-zstd-batch-v1'" "$dir/mode2_push.log"
 verify_store "$dir/mode2_dst"
-echo "[PASS] Mode 2 auto-dispatch push"
+echo "[PASS] Mode 2 auto-dispatch push (strict transport=quic)"
+
+run_nix "mode2_explicit_helper" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
+  --to "oxssh://ox-loop?rich-transport=true&remote-program=oxssh-nix-helper&remote-store=$dir/mode2_explicit_helper_dst" "${paths[@]}"
+grep -q "transport=quic" "$dir/mode2_explicit_helper.log"
+grep -q "OxSSH rich transport accepted" "$dir/mode2_explicit_helper.log"
+grep -q "negotiated feature 'bulk-sideband-v1'" "$dir/mode2_explicit_helper.log"
+grep -q "negotiated feature 'bulk-zstd-batch-v1'" "$dir/mode2_explicit_helper.log"
+verify_store "$dir/mode2_explicit_helper_dst"
+echo "[PASS] Mode 2 explicit remote-program=oxssh-nix-helper push"
+
+run_nix "mode2_udpmux" "$dir/bin-ox" copy --no-check-sigs --from "$dir/source" \
+  --to "oxssh://ox-loop?rich-transport=true&transport=udpmux&remote-store=$dir/mode2_udpmux_dst" "${paths[@]}"
+grep -q "transport=udpmux" "$dir/mode2_udpmux.log"
+grep -q "OxSSH rich transport accepted" "$dir/mode2_udpmux.log"
+grep -q "negotiated feature 'bulk-zstd-batch-v1'" "$dir/mode2_udpmux.log"
+verify_store "$dir/mode2_udpmux_dst"
+echo "[PASS] Mode 2 explicit transport=udpmux push"
 
 run_nix "mode2_pull" "$dir/bin-ox" copy --no-check-sigs \
   --from "oxssh://ox-loop?rich-transport=true&remote-store=$dir/mode2_dst" \
@@ -354,7 +372,16 @@ if grep -q "OxSSH rich transport accepted" "$dir/optout_param.log"; then
   exit 1
 fi
 verify_store "$dir/optout_param_dst"
-echo "[PASS] OXSSH_RICH=0 and rich-transport=false fallback"
+
+if timeout 30 env OXSSH_RICH=0 PATH="$dir/bin-ox:$nixbin:$PATH" NIX_SSHOPTS="-F $dir/ssh_config" \
+    "$nixbin/nix" --debug copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://ox-loop?rich-transport=true&remote-store=$dir/strict_env_disabled_dst" "${paths[@]}" \
+    >"$dir/strict_env_disabled.log" 2>&1; then
+  echo "error: rich-transport=true unexpectedly succeeded when OXSSH_RICH=0" >&2
+  exit 1
+fi
+grep -q "OXSSH_RICH" "$dir/strict_env_disabled.log"
+echo "[PASS] OXSSH_RICH=0 and rich-transport=false fallback + strict OXSSH_RICH=0 rejection"
 
 echo "=== 8. Local OpenSSH-only client fallback (no oxssh on PATH) ==="
 if ! timeout 120 env PATH="$dir/bin-openssh:$nixbin" NIX_SSHOPTS="-F $dir/ssh_config" \
@@ -370,7 +397,22 @@ if grep -q "OxSSH rich transport accepted" "$dir/local_openssh_fallback.log"; th
   exit 1
 fi
 verify_store "$dir/local_openssh_dst"
-echo "[PASS] Local OpenSSH-only client graceful fallback to ssh-ng"
+
+if timeout 30 env PATH="$dir/bin-openssh:$nixbin" NIX_SSHOPTS="-F $dir/ssh_config" \
+    "$nixbin/nix" --debug copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://ox-loop?rich-transport=true&remote-store=$dir/local_openssh_strict_dst" "${paths[@]}" \
+    >"$dir/local_openssh_strict.log" 2>&1; then
+  echo "error: rich-transport=true unexpectedly succeeded with OpenSSH-only client" >&2
+  exit 1
+fi
+if timeout 30 env PATH="$dir/bin-openssh:$nixbin" NIX_SSHOPTS="-F $dir/ssh_config" \
+    "$nixbin/nix" --debug copy --no-check-sigs --from "$dir/source" \
+    --to "oxssh://ox-loop?transport=quic&remote-store=$dir/local_openssh_quic_dst" "${paths[@]}" \
+    >"$dir/local_openssh_quic.log" 2>&1; then
+  echo "error: transport=quic unexpectedly succeeded with OpenSSH-only client" >&2
+  exit 1
+fi
+echo "[PASS] Local OpenSSH-only client graceful fallback + strict rejection"
 
 echo "=== 9. Remote oxsshd with PermitRichTransport no (Decline fallback & strict fail) ==="
 stop_oxsshd
@@ -441,7 +483,15 @@ EOF
     --from "oxssh://openssh-loop?remote-store=$dir/openssh_target_dst" \
     --to "$dir/openssh_target_pull" "${paths[@]}"
   verify_store "$dir/openssh_target_pull"
-  echo "[PASS] Stock OpenSSH sshd target graceful fallback to ssh-ng (push + pull)"
+
+  if timeout 20 env PATH="$dir/bin-ox:$nixbin:$PATH" NIX_SSHOPTS="-F $dir/ssh_config -oConnectTimeout=3" \
+      "$nixbin/nix" --debug copy --no-check-sigs --from "$dir/source" \
+      --to "oxssh://openssh-loop?rich-transport=true&remote-store=$dir/openssh_target_strict_dst" "${paths[@]}" \
+      >"$dir/openssh_target_strict.log" 2>&1; then
+    echo "error: rich-transport=true unexpectedly succeeded against stock OpenSSH sshd" >&2
+    exit 1
+  fi
+  echo "[PASS] Stock OpenSSH sshd target graceful fallback + strict rich-transport=true refusal"
 else
   echo "[SKIP] stock sshd not found in PATH"
 fi

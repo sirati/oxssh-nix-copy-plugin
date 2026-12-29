@@ -77,7 +77,8 @@ OXSSH_RICH=0 nix copy --to oxssh://buildhost /nix/store/...
 
 All standard `ssh-ng://` parameters (`max-connections`, `max-connection-age`, `ssh-key`, `base64-ssh-public-host-key`, `compress`, `remote-store`, `store`, `trusted`) are supported, plus:
 
-- `rich-transport`: `auto` (default), `true`, or `false`.
+- `rich-transport`: `auto` (default), `true`, or `false`. With `rich-transport=true`, the plugin fails closed instead of falling back to plain `ssh-ng` (including if `OXSSH_RICH=0` is set or the remote only speaks OpenSSH) and defaults OxSSH to `TransportMode=quic` so `oxssh` never races plain TCP SSHv2 fallback.
+- `transport`: optional OxSSH transport mode (`auto`, `quic`, or `udpmux`). Defaults to `quic` when `rich-transport=true` and unset; explicit `NIX_SSHOPTS="-oTransportMode=..."` still takes precedence under first-match-wins.
 - `remote-program`: override remote daemon command (when unset, automatically selects `oxssh-nix-helper` on rich sessions if available on remote `PATH`, otherwise `nix-daemon`).
 - `ssh-program`: override local SSH binary (when empty, probes `ssh` then `oxssh` for `oxssh-rich`, falling back to `ssh`).
 

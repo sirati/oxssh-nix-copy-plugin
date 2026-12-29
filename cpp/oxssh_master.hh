@@ -30,6 +30,7 @@ private:
     const bool compress;
     const nix::Descriptor logFD;
     const RichMode richMode;
+    const OxTransportMode transportMode;
     const std::string explicitSshProgram;
 
     const nix::ref<const nix::AutoDelete> tmpDir;
@@ -43,9 +44,9 @@ private:
 
     nix::Sync<State> state_;
 
-    void addCommonSSHOpts(nix::OsStrings & args);
-    bool isMasterRunning(const std::string & sshProgram);
-    std::filesystem::path startMaster(const std::string & sshProgram);
+    void addCommonSSHOpts(nix::OsStrings & args, bool isOxssh);
+    bool isMasterRunning(const std::string & sshProgram, bool isOxssh);
+    std::filesystem::path startMaster(const std::string & sshProgram, bool isOxssh);
 
 public:
     OxSSHMaster(
@@ -55,6 +56,7 @@ public:
         bool useMaster,
         bool compress,
         RichMode richMode,
+        OxTransportMode transportMode = OxTransportMode::Unset,
         std::string explicitSshProgram = "",
         nix::Descriptor logFD = nix::INVALID_DESCRIPTOR);
 
@@ -69,6 +71,11 @@ public:
     bool isFakeSSH() const noexcept
     {
         return fakeSSH;
+    }
+
+    bool requiresRich() const noexcept
+    {
+        return richMode == RichMode::True && !fakeSSH;
     }
 
     /// Build remote daemon argv and spawn `ssh` / `oxssh` (or local `nix-daemon` for `localhost`).

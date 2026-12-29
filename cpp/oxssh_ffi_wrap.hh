@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cstdint>
 #include <exception>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -30,6 +31,13 @@ enum class RichMode : uint8_t {
     False = 2,
 };
 
+enum class OxTransportMode : uint8_t {
+    Unset = 0,
+    Auto = 1,
+    Quic = 2,
+    UdpMux = 3,
+};
+
 inline RichMode parseRichMode(std::string_view raw)
 {
     std::string lower;
@@ -46,6 +54,44 @@ inline RichMode parseRichMode(std::string_view raw)
         return RichMode::False;
     throw nix::UsageError(
         "invalid 'rich-transport' setting '%s' (expected 'auto', 'true', or 'false')", raw);
+}
+
+inline OxTransportMode parseOxTransportMode(std::string_view raw)
+{
+    std::string lower;
+    auto trimmed = nix::trim(raw);
+    lower.reserve(trimmed.size());
+    for (unsigned char c : trimmed)
+        lower.push_back(static_cast<char>(std::tolower(c)));
+
+    if (lower.empty())
+        return OxTransportMode::Unset;
+    if (lower == "auto")
+        return OxTransportMode::Auto;
+    if (lower == "quic")
+        return OxTransportMode::Quic;
+    if (lower == "udpmux" || lower == "quicoverudpmux")
+        return OxTransportMode::UdpMux;
+    throw nix::UsageError(
+        "invalid 'transport' setting '%s' (expected 'auto', 'quic', or 'udpmux')", raw);
+}
+
+inline std::optional<std::string_view> resolveOxTransportFlag(
+    RichMode richMode, OxTransportMode transportMode) noexcept
+{
+    switch (transportMode) {
+    case OxTransportMode::Quic:
+        return "-oTransportMode=quic";
+    case OxTransportMode::UdpMux:
+        return "-oTransportMode=udpmux";
+    case OxTransportMode::Auto:
+        return std::nullopt;
+    case OxTransportMode::Unset:
+        if (richMode == RichMode::True)
+            return "-oTransportMode=quic";
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 inline bool nixInterruptCb(void *) noexcept

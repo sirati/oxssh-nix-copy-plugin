@@ -375,6 +375,10 @@ pkgs.testers.runNixOSTest {
     assert "OxSSH rich transport accepted" not in client.succeed("cat /tmp/optout.log")
     assert oxserver.succeed(f"sha256sum {p_optout} | awk '{{print $1}}'").strip() == optout_sha
 
+    client.fail(
+        f"su - alice -c \"OXSSH_RICH=0 nix --debug copy --no-check-sigs --to 'oxssh://oxserver?rich-transport=true' {p_optout}\""
+    )
+
     client.succeed("dd if=/dev/urandom of=/tmp/openssh_cli.bin bs=1M count=1 status=none")
     p_oc = client.succeed("su - alice -c 'nix store add /tmp/openssh_cli.bin'").strip()
     oc_sha = client.succeed(f"sha256sum {p_oc} | awk '{{print $1}}'").strip()
@@ -399,6 +403,11 @@ pkgs.testers.runNixOSTest {
         f"su - alice -c \"nix --debug copy --no-check-sigs --from oxssh://sshserver {p_ssh_remote} 2>/tmp/ssh_pull.log\""
     )
     assert client.succeed(f"sha256sum {p_ssh_remote} | awk '{{print $1}}'").strip() == ssh_remote_sha
+
+    # Strict rich-transport=true must never fall back to stock OpenSSH sshd
+    client.fail(
+        f"su - alice -c \"NIX_SSHOPTS='-oConnectTimeout=3' nix --debug copy --no-check-sigs --to 'oxssh://sshserver?rich-transport=true' {p_rand}\""
+    )
 
     # 11. PermitRichTransport=false via NixOS specialisation (auto fallback + strict fail)
     oxserver.succeed("/run/current-system/specialisation/noRich/bin/switch-to-configuration test")

@@ -106,6 +106,7 @@ if(BUILD_TESTING)
   )
 
   target_include_directories(oxssh-nix-unit-tests PRIVATE
+    "${OXSSH_FFI_INCLUDE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/cpp"
   )
 

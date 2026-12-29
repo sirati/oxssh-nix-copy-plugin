@@ -1,6 +1,8 @@
+#include "oxssh_ffi_wrap.hh"
 #include "oxssh_known_hosts.hh"
 
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -241,6 +243,78 @@ int main()
         "reject invalid base64",
         "!!!not-base64!!!",
         "while decoding ssh public host key");
+
+    // 9. parseRichMode / parseOxTransportMode / resolveOxTransportFlag
+    auto expectFlag = [](std::string_view label,
+                         oxssh_nix::RichMode rich,
+                         oxssh_nix::OxTransportMode tr,
+                         std::optional<std::string_view> expected) {
+        auto actual = oxssh_nix::resolveOxTransportFlag(rich, tr);
+        if (actual != expected) {
+            std::cerr << "FAIL [" << label << "]: got '" << (actual ? *actual : "<none>")
+                      << "', expected '" << (expected ? *expected : "<none>") << "'\n";
+            ++failures;
+        }
+    };
+
+    if (oxssh_nix::parseRichMode("") != oxssh_nix::RichMode::Auto
+        || oxssh_nix::parseRichMode("auto") != oxssh_nix::RichMode::Auto
+        || oxssh_nix::parseRichMode("true") != oxssh_nix::RichMode::True
+        || oxssh_nix::parseRichMode("1") != oxssh_nix::RichMode::True
+        || oxssh_nix::parseRichMode("false") != oxssh_nix::RichMode::False)
+    {
+        std::cerr << "FAIL [parseRichMode]: unexpected result\n";
+        ++failures;
+    }
+
+    if (oxssh_nix::parseOxTransportMode("") != oxssh_nix::OxTransportMode::Unset
+        || oxssh_nix::parseOxTransportMode("auto") != oxssh_nix::OxTransportMode::Auto
+        || oxssh_nix::parseOxTransportMode("quic") != oxssh_nix::OxTransportMode::Quic
+        || oxssh_nix::parseOxTransportMode("QUIC") != oxssh_nix::OxTransportMode::Quic
+        || oxssh_nix::parseOxTransportMode("udpmux") != oxssh_nix::OxTransportMode::UdpMux
+        || oxssh_nix::parseOxTransportMode("quicoverudpmux") != oxssh_nix::OxTransportMode::UdpMux)
+    {
+        std::cerr << "FAIL [parseOxTransportMode]: unexpected result\n";
+        ++failures;
+    }
+
+    try {
+        (void) oxssh_nix::parseOxTransportMode("ssh2");
+        std::cerr << "FAIL [parseOxTransportMode rejects ssh2]: expected nix::UsageError\n";
+        ++failures;
+    } catch (const nix::UsageError &) {
+    }
+
+    expectFlag(
+        "rich=auto transport=unset -> none",
+        oxssh_nix::RichMode::Auto,
+        oxssh_nix::OxTransportMode::Unset,
+        std::nullopt);
+    expectFlag(
+        "rich=true transport=unset -> -oTransportMode=quic",
+        oxssh_nix::RichMode::True,
+        oxssh_nix::OxTransportMode::Unset,
+        "-oTransportMode=quic");
+    expectFlag(
+        "rich=true transport=auto -> none",
+        oxssh_nix::RichMode::True,
+        oxssh_nix::OxTransportMode::Auto,
+        std::nullopt);
+    expectFlag(
+        "rich=true transport=udpmux -> -oTransportMode=udpmux",
+        oxssh_nix::RichMode::True,
+        oxssh_nix::OxTransportMode::UdpMux,
+        "-oTransportMode=udpmux");
+    expectFlag(
+        "rich=auto transport=quic -> -oTransportMode=quic",
+        oxssh_nix::RichMode::Auto,
+        oxssh_nix::OxTransportMode::Quic,
+        "-oTransportMode=quic");
+    expectFlag(
+        "rich=false transport=unset -> none",
+        oxssh_nix::RichMode::False,
+        oxssh_nix::OxTransportMode::Unset,
+        std::nullopt);
 
     if (failures != 0) {
         std::cerr << failures << " test(s) failed\n";

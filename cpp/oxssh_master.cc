@@ -89,6 +89,7 @@ OxSSHMaster::OxSSHMaster(
     bool useMaster,
     bool compress,
     RichMode richMode,
+    OxTransportMode transportMode,
     std::string explicitSshProgram,
     nix::Descriptor logFD)
     : authority(authority)
@@ -106,6 +107,7 @@ OxSSHMaster::OxSSHMaster(
     , compress(compress)
     , logFD(logFD)
     , richMode(richMode)
+    , transportMode(transportMode)
     , explicitSshProgram(std::move(explicitSshProgram))
     , tmpDir(nix::make_ref<nix::AutoDelete>(nix::createTempDir("", "oxssh-nix", 0700)))
 {
@@ -116,10 +118,15 @@ OxSSHMaster::OxSSHMaster(
     }
 }
 
-void OxSSHMaster::addCommonSSHOpts(nix::OsStrings & args)
+void OxSSHMaster::addCommonSSHOpts(nix::OsStrings & args, bool isOxssh)
 {
     auto sshArgs = nix::getNixSshOpts();
     args.insert(args.end(), sshArgs.begin(), sshArgs.end());
+
+    if (isOxssh) {
+        if (auto transportFlag = resolveOxTransportFlag(richMode, transportMode))
+            args.push_back(nix::string_to_os_string(*transportFlag));
+    }
 
     if (keyFile)
         args.insert(args.end(), {OS_STR("-i"), keyFile->native()});
@@ -136,10 +143,10 @@ void OxSSHMaster::addCommonSSHOpts(nix::OsStrings & args)
     args.push_back(OS_STR("-oLocalCommand=echo started"));
 }
 
-bool OxSSHMaster::isMasterRunning(const std::string & sshProgram)
+bool OxSSHMaster::isMasterRunning(const std::string & sshProgram, bool isOxssh)
 {
     nix::OsStrings args = {OS_STR("-O"), OS_STR("check"), nix::string_to_os_string(hostnameAndUser)};
-    addCommonSSHOpts(args);
+    addCommonSSHOpts(args, isOxssh);
 
     nix::RunOptions opts;
     opts.program = sshProgram;
@@ -150,7 +157,7 @@ bool OxSSHMaster::isMasterRunning(const std::string & sshProgram)
     return res.first == 0;
 }
 
-std::filesystem::path OxSSHMaster::startMaster(const std::string & sshProgram)
+std::filesystem::path OxSSHMaster::startMaster(const std::string & sshProgram, bool isOxssh)
 {
     if (!useMaster)
         return {};
@@ -162,7 +169,7 @@ std::filesystem::path OxSSHMaster::startMaster(const std::string & sshProgram)
 
     auto suspension = nix::logger->suspend();
 
-    if (isMasterRunning(sshProgram))
+    if (isMasterRunning(sshProgram, isOxssh))
         return {};
 
     state->socketPath = tmpDir->path() / "ssh.sock";
@@ -191,7 +198,7 @@ std::filesystem::path OxSSHMaster::startMaster(const std::string & sshProgram)
             };
             if (nix::verbosity >= nix::lvlChatty)
                 args.push_back(OS_STR("-v"));
-            addCommonSSHOpts(args);
+            addCommonSSHOpts(args, isOxssh);
             auto env = createSSHEnv();
             nix::execvpe(
                 args.begin()->c_str(),
@@ -222,6 +229,7 @@ std::unique_ptr<OxSSHMaster::Connection> OxSSHMaster::startDaemon(
 {
     ProbeGuard probe;
     std::string sshProgram = explicitSshProgram.empty() ? "ssh" : explicitSshProgram;
+    bool isOxssh = false;
     bool offerRichTransport = false;
 
     if (!fakeSSH) {
@@ -233,9 +241,24 @@ std::unique_ptr<OxSSHMaster::Connection> OxSSHMaster::startDaemon(
             err.size());
         checkFfi(st, err.data(), "resolving SSH program for oxssh://");
         sshProgram = probe.programPath();
+        isOxssh = probe.raw.supported;
 
-        if (richMode != RichMode::False && !oxssh_ffi_env_disabled()) {
-            if (probe.raw.supported) {
+        const bool envDisabled = oxssh_ffi_env_disabled();
+        if (richMode == RichMode::True && envDisabled) {
+            throw nix::Error(
+                "rich-transport=true requested, but disabled by OXSSH_RICH environment variable");
+        }
+
+        if ((transportMode == OxTransportMode::Quic || transportMode == OxTransportMode::UdpMux)
+            && !isOxssh)
+        {
+            throw nix::Error(
+                "OxSSH transport requested, but '%s -Q oxssh-rich' is not supported",
+                sshProgram);
+        }
+
+        if (richMode != RichMode::False && !envDisabled) {
+            if (isOxssh) {
                 offerRichTransport = true;
             } else if (richMode == RichMode::True) {
                 throw nix::Error(
@@ -249,7 +272,8 @@ std::unique_ptr<OxSSHMaster::Connection> OxSSHMaster::startDaemon(
         }
     }
 
-    std::filesystem::path socketPath = fakeSSH ? std::filesystem::path{} : startMaster(sshProgram);
+    std::filesystem::path socketPath =
+        fakeSSH ? std::filesystem::path{} : startMaster(sshProgram, isOxssh);
 
     nix::Pipe in, out;
     in.create();
@@ -338,7 +362,7 @@ std::unique_ptr<OxSSHMaster::Connection> OxSSHMaster::startDaemon(
                     nix::string_to_os_string(hostnameAndUser),
                     OS_STR("-x"),
                 };
-                addCommonSSHOpts(args);
+                addCommonSSHOpts(args, isOxssh);
                 if (!socketPath.empty())
                     args.insert(
                         args.end(),
@@ -366,7 +390,7 @@ std::unique_ptr<OxSSHMaster::Connection> OxSSHMaster::startDaemon(
     out.writeSide = nix::INVALID_DESCRIPTOR;
     richChildFd = nix::AutoCloseFD{};
 
-    if (!fakeSSH && !useMaster && !isMasterRunning(sshProgram)) {
+    if (!fakeSSH && !useMaster && !isMasterRunning(sshProgram, isOxssh)) {
         std::string reply;
         try {
             reply = nix::readLine(out.readSide.get());
@@ -413,6 +437,11 @@ std::unique_ptr<OxSSHMaster::Connection> OxSSHMaster::startDaemon(
                 "OxSSH declined or unavailable (%s); falling back to plain ssh-ng",
                 err[0] != '\0' ? err.data() : "declined");
         }
+    }
+
+    if (requiresRich() && !conn->richBridge) {
+        throw nix::Error(
+            "rich-transport=true requested, but OxSSH rich transport bridge was not established");
     }
 
     return conn;
