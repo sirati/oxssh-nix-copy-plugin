@@ -22,7 +22,7 @@ Nix only added `-ng` to `ssh-ng://` because `ssh://` was already taken by the ol
 - `cpp/oxssh_store.cc` & `cpp/oxssh_master.cc`: C++ `nix::RemoteStore` subclass loaded via `nix_plugin_entry()`. Does not link `libnixstore`/`libnixutil` directly so symbols bind to the running Nix binary at `dlopen` time.
 - `cpp/oxssh_nix_helper.cc`: optional remote `--stdio` helper linking stock `libnixstore` + `oxssh-nix-ffi` to serve Mode 2 (`bulk-sideband-v1`) pushes and pulls without forking Nix.
 
-The Rust FFI crate (`oxssh-nix-ffi`) and the C++ plugin (`oxssh-nix-copy-plugin`) are separate Nix derivations, so a Nix minor-version bump only recompiles the small C++ shim against `config.nix.package`. At load time, `nix_plugin_entry()` checks `nix::nixVersion` against the Nix version it was compiled for and skips registration with a warning if another Nix binary loads it, avoiding ABI crashes.
+The Rust FFI crate (`oxssh-nix-ffi`) and the C++ plugin (`oxssh-nix-copy-plugin`) are separate Nix derivations, so a Nix minor-version bump only recompiles the small C++ shim against `config.nix.package`. Both `nix/plugin.nix` and the NixOS/nix-darwin modules fail Nix evaluation if the plugin package or `nixComponents` version does not match the target `config.nix.package`, and `installCheckPhase` loads the compiled library into `nixPackage` and fails the build if registration is skipped. At runtime, `nix_plugin_entry()` still checks `nix::nixVersion` against `OXSSH_BUILT_NIX_VERSION` and skips registration with a warning if an unrelated Nix binary loads it.
 
 ## Usage
 

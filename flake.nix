@@ -36,11 +36,13 @@
           key = toString module;
           imports = [
             (
-              { config, lib, pkgs, ... }:
-              import module {
-                inherit config lib pkgs;
-                unit2nixFlake = unit2nix;
-              }
+              args@{ config, lib, pkgs, ... }:
+              import module (
+                args
+                // {
+                  unit2nixFlake = unit2nix;
+                }
+              )
             )
           ];
         };
