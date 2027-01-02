@@ -43,11 +43,11 @@ namespace {
 constexpr size_t kChunkBytes = 240 * 1024;
 constexpr size_t kZstdChunkBytes = 240 * 1024;
 constexpr size_t kZstdWindowTargetBytes = 16 * kZstdChunkBytes;
-constexpr size_t kZstdMaxQueuedBytes = 8 * 1024 * 1024;
+constexpr size_t kZstdMaxQueuedBytes = 16 * 1024 * 1024;
 constexpr int kZstdCompressionLevel = 3;
 constexpr size_t kMaxQueuedChunks = 32;
 constexpr size_t kOpenWindow = 256;
-constexpr uint64_t kInitialPullCredit = 8ULL * 1024 * 1024;
+constexpr uint64_t kInitialPullCredit = 16ULL * 1024 * 1024;
 constexpr uint64_t kCreditFlushThreshold = 1024 * 1024;
 
 Logger::Fields readLoggerFields(Source & from)
@@ -935,7 +935,7 @@ public:
                                 std::rethrow_exception(q.ex);
 
                             auto readyToSend = [&]() {
-                                return q.ex != nullptr || q.producerDone || q.queuedBytes >= windowTarget;
+                                return q.ex != nullptr || q.producerDone || !q.chunks.empty();
                             };
 
                             if (!readyToSend()) {

@@ -1,4 +1,5 @@
 #include "oxssh_ffi_wrap.hh"
+#include "oxssh_progress_throttle.hh"
 
 #include "nix/store/build-result.hh"
 #include "nix/store/daemon.hh"
@@ -29,6 +30,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -51,11 +53,10 @@ using namespace nix;
 namespace {
 
 constexpr size_t kChunkBytes = 240 * 1024;
-constexpr size_t kZstdWindowTargetBytes = 16 * kChunkBytes;
-constexpr size_t kMaxQueuedCompressedBytes = 32 * 1024 * 1024;
+constexpr size_t kMaxQueuedCompressedBytes = 64 * 1024 * 1024;
 constexpr int kZstdCompressionLevel = 3;
 constexpr uint64_t kCreditFlushThreshold = 256 * 1024;
-constexpr uint64_t kInitialStageCredit = 8ULL * 1024 * 1024;
+constexpr uint64_t kInitialStageCredit = 16ULL * 1024 * 1024;
 
 Sink & writeLoggerFields(Sink & sink, const Logger::Fields & fields)
 {
@@ -80,6 +81,7 @@ struct TunnelLogger : public Logger
     {
         bool canSendStderr = false;
         std::vector<std::string> pendingMsgs;
+        ProgressThrottle progressThrottle;
     };
 
     Sync<State> state_;
@@ -172,6 +174,10 @@ struct TunnelLogger : public Logger
 
     void stopActivity(ActivityId act) override
     {
+        {
+            auto state(state_.lock());
+            state->progressThrottle.clearActivity(act);
+        }
         if (clientVersion.number < WorkerProto::Version::Number{1, 20})
             return;
         StringSink buf;
@@ -183,6 +189,12 @@ struct TunnelLogger : public Logger
     {
         if (clientVersion.number < WorkerProto::Version::Number{1, 20})
             return;
+        if (type == resProgress) {
+            auto state(state_.lock());
+            if (!state->progressThrottle.shouldEmit(
+                    act, isFinalProgressResult(fields), ProgressThrottle::Clock::now()))
+                return;
+        }
         StringSink buf;
         buf << STDERR_RESULT << act << type;
         writeLoggerFields(buf, fields);
@@ -901,7 +913,7 @@ void handleGetNarZstd(
     try {
         uint64_t sentOffset = 0;
         std::string burstBuf;
-        burstBuf.reserve(kZstdWindowTargetBytes);
+        burstBuf.reserve(kChunkBytes);
 
         auto flushBurst = [&]() {
             size_t pos = 0;
@@ -946,11 +958,11 @@ void handleGetNarZstd(
 
         LambdaSink chunkSink([&](std::string_view data) {
             while (!data.empty()) {
-                size_t space = kZstdWindowTargetBytes - burstBuf.size();
+                size_t space = kChunkBytes - burstBuf.size();
                 size_t take = std::min(data.size(), space);
                 burstBuf.append(data.substr(0, take));
                 data.remove_prefix(take);
-                if (burstBuf.size() >= kZstdWindowTargetBytes)
+                if (burstBuf.size() >= kChunkBytes)
                     flushBurst();
             }
         });

@@ -8,10 +8,16 @@
 #include "nix/util/logging.hh"
 #include "nix/util/util.hh"
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <fcntl.h>
 #include <sstream>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace oxssh_nix {
@@ -445,6 +451,53 @@ std::unique_ptr<OxSSHMaster::Connection> OxSSHMaster::startDaemon(
     }
 
     return conn;
+}
+
+OxSSHMaster::Connection::~Connection() noexcept
+{
+    const bool hadRich = static_cast<bool>(richBridge);
+
+    // Close the rich transport IPC socket and stdio pipes first so `oxssh`
+    // observes EOF and closes the QUIC connection cleanly (avoiding server-side
+    // idle-timeout warnings and orphaned remote helpers holding Nix store locks).
+    richBridge = ClientBridgeGuard{};
+    in.close();
+    out.close();
+
+#ifndef _WIN32
+    pid_t pid = sshPid.release();
+    if (pid <= 0)
+        return;
+
+    auto reap = [&](std::chrono::milliseconds budget) noexcept -> bool {
+        auto deadline = std::chrono::steady_clock::now() + budget;
+        while (true) {
+            int status = 0;
+            pid_t r = ::waitpid(pid, &status, WNOHANG);
+            if (r == pid || (r < 0 && errno == ECHILD))
+                return true;
+            if (r < 0 && errno == EINTR)
+                continue;
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+                return false;
+            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+            std::this_thread::sleep_for(std::min(std::chrono::milliseconds{5}, rem));
+        }
+    };
+
+    if (reap(hadRich ? std::chrono::milliseconds{600} : std::chrono::milliseconds{150}))
+        return;
+
+    ::kill(pid, SIGTERM);
+    if (reap(std::chrono::milliseconds{150}))
+        return;
+
+    ::kill(pid, SIGKILL);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+#endif
 }
 
 } // namespace oxssh_nix

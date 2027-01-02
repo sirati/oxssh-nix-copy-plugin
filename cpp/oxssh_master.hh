@@ -66,6 +66,11 @@ public:
         nix::AutoCloseFD out;
         nix::AutoCloseFD in;
         ClientBridgeGuard richBridge;
+
+        Connection() = default;
+        ~Connection() noexcept;
+        Connection(const Connection &) = delete;
+        Connection & operator=(const Connection &) = delete;
     };
 
     bool isFakeSSH() const noexcept

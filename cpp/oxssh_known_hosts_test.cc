@@ -1,6 +1,8 @@
 #include "oxssh_ffi_wrap.hh"
 #include "oxssh_known_hosts.hh"
+#include "oxssh_progress_throttle.hh"
 
+#include <chrono>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -315,6 +317,68 @@ int main()
         oxssh_nix::RichMode::False,
         oxssh_nix::OxTransportMode::Unset,
         std::nullopt);
+
+    // 10. ProgressThrottle and isFinalProgressResult
+    {
+        using Clock = oxssh_nix::ProgressThrottle::Clock;
+        oxssh_nix::ProgressThrottle throttle(std::chrono::milliseconds{250});
+        auto t0 = Clock::now();
+
+        if (!throttle.shouldEmit(42, false, t0)) {
+            std::cerr << "FAIL [ProgressThrottle]: first event must emit\n";
+            ++failures;
+        }
+        if (throttle.shouldEmit(42, false, t0 + std::chrono::milliseconds{10})) {
+            std::cerr << "FAIL [ProgressThrottle]: event within interval must be throttled\n";
+            ++failures;
+        }
+        if (!throttle.shouldEmit(99, false, t0 + std::chrono::milliseconds{10})) {
+            std::cerr << "FAIL [ProgressThrottle]: distinct activity must emit immediately\n";
+            ++failures;
+        }
+        if (!throttle.shouldEmit(42, true, t0 + std::chrono::milliseconds{20})) {
+            std::cerr << "FAIL [ProgressThrottle]: final progress must bypass throttle\n";
+            ++failures;
+        }
+        if (throttle.shouldEmit(42, false, t0 + std::chrono::milliseconds{100})) {
+            std::cerr << "FAIL [ProgressThrottle]: post-final event within interval must throttle\n";
+            ++failures;
+        }
+        if (!throttle.shouldEmit(42, false, t0 + std::chrono::milliseconds{270})) {
+            std::cerr << "FAIL [ProgressThrottle]: event after interval must emit\n";
+            ++failures;
+        }
+        throttle.clearActivity(42);
+        if (throttle.trackedCount() != 1) {
+            std::cerr << "FAIL [ProgressThrottle]: clearActivity should remove activity\n";
+            ++failures;
+        }
+        if (!throttle.shouldEmit(42, false, t0 + std::chrono::milliseconds{280})) {
+            std::cerr << "FAIL [ProgressThrottle]: cleared activity must emit immediately\n";
+            ++failures;
+        }
+
+        nix::Logger::Fields mid{uint64_t{50}, uint64_t{100}, uint64_t{1}, uint64_t{0}};
+        nix::Logger::Fields complete{uint64_t{100}, uint64_t{100}, uint64_t{1}, uint64_t{0}};
+        nix::Logger::Fields idleDone{uint64_t{50}, uint64_t{0}, uint64_t{0}, uint64_t{0}};
+        nix::Logger::Fields zeroStart{uint64_t{0}, uint64_t{0}, uint64_t{0}, uint64_t{0}};
+        if (oxssh_nix::isFinalProgressResult(mid)) {
+            std::cerr << "FAIL [isFinalProgressResult]: mid-progress must not be final\n";
+            ++failures;
+        }
+        if (!oxssh_nix::isFinalProgressResult(complete)) {
+            std::cerr << "FAIL [isFinalProgressResult]: done==expected must be final\n";
+            ++failures;
+        }
+        if (!oxssh_nix::isFinalProgressResult(idleDone)) {
+            std::cerr << "FAIL [isFinalProgressResult]: done>0 running==0 must be final\n";
+            ++failures;
+        }
+        if (oxssh_nix::isFinalProgressResult(zeroStart)) {
+            std::cerr << "FAIL [isFinalProgressResult]: 0/0/0 must not be final\n";
+            ++failures;
+        }
+    }
 
     if (failures != 0) {
         std::cerr << failures << " test(s) failed\n";
